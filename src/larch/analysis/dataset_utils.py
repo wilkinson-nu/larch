@@ -20,7 +20,7 @@ def get_dataset(input_dir, nevents, nom_transform=False, return_metadata=False):
         ])
     
     dataset = single_2d_dataset_ME(input_dir, \
-                                   transform=nom_transform, \
+                                   nom_transform=nom_transform, \
                                    max_events=nevents,\
                                    return_metadata=return_metadata)
     this_collate = solo_ME_collate_fn
