@@ -267,8 +267,8 @@ class VICRegLossModDistributed(nn.Module):
             "covariance_global": cov_global.detach(),
             "correlation_global": corr_global.detach(),            
             "covariance": covariance_loss.detach(),
-            "covariance_chunked": cov_chunk.detach(),
-            "covariance_gap": (cov_chunk - cov_global).detach(),
+            "covariance_chunked": corr_chunk.detach(),
+            "covariance_gap": (corr_chunk - corr_global).detach(),
             "eig_top1": ev1[-1], "eig_top2": ev1[-2], "eig_top5": ev1[-5],
             "eig_n_above_cap": (ev1 > self.eig_cap).sum().float(),
             "eig_r": 0.5 * (r1 + r2).detach(),                     # 1 = isotropic
@@ -286,8 +286,8 @@ class VICRegLossModDistributed(nn.Module):
             
         terms = {"inv": self.sim_coeff * invariance_loss,
                  "var": self.std_coeff * variance_loss,
-                 "cov": self.cov_coeff * covariance_loss,
-                 "eig": eig_coeff * eig_loss}
+                 "cov": self.cov_coeff * covariance_loss}
+        if self.eig_coeff > 0: terms["eig"]= eig_coeff * eig_loss
             
         for k, t in terms.items():
             g, = torch.autograd.grad(t, emb_cat, retain_graph=True, allow_unused=True)
