@@ -1,10 +1,10 @@
 import torch
-from torch import nn
+import torch.nn.functional as F
 import torch.distributed as dist
 
 @torch.no_grad()
 def alignment(z_cat):
-    z_cat = nn.functional.normalize(z_cat, dim=1)
+    z_cat = F.normalize(z_cat, dim=1)
     batch_size = z_cat.shape[0] // 2
     z_i, z_j = z_cat[:batch_size], z_cat[batch_size:]    
     cos = (z_i * z_j).sum(dim=1)
@@ -12,7 +12,7 @@ def alignment(z_cat):
 
 @torch.no_grad()
 def uniformity(z, t=2):
-    z = nn.functional.normalize(z.float(), dim=1)
+    z = F.normalize(z.float(), dim=1)
     sim = z @ z.T  # cosine similarity matrix since z is normalised
     sq_pdist = 2 - 2 * sim
     mask = ~torch.eye(z.size(0), device=z.device, dtype=torch.bool)
@@ -37,22 +37,22 @@ def argmax_consistency(c_cat):
 def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
     '''
-    Each element in buffer is the concatenation of the two views in a batch
-    Loop over the buffer and calculate values for each batch and then average
+    Each element in buffer is the concatenation of the two views from one training step (consecutive steps).
+
+    Covariance-based metrics (lambdas, deff, rankme, l1 ratios) use the pooled within-group covariance: 
+    each view of each batch is centered on its own mean, so step-to-step motion of the mean does not contaminate them.
+
+    Motion of the batch mean across consecutive buffer entries is reported separately as mean_norm, mean_step and mean_cos.
     '''
 
     dim = buffer[0].shape[1]
-    ssum = torch.zeros(dim, dtype=torch.float64, device=device)
-    smat = torch.zeros(dim, dim, dtype=torch.float64, device=device)
 
-    ## Add separate views
-    ssum_m = torch.zeros(dim, dtype=torch.float64, device=device)
-    smat_m = torch.zeros(dim, dim, dtype=torch.float64, device=device)
-    ssum_d = torch.zeros(dim, dtype=torch.float64, device=device)
-    smat_d = torch.zeros(dim, dim, dtype=torch.float64, device=device)
-    
-    n = 0
-    
+    smat = torch.zeros(dim, dim, dtype=torch.float64, device=device)     # per view, per batch, centered
+    smat_m = torch.zeros(dim, dim, dtype=torch.float64, device=device)   # view average, per batch, centered
+    smat_d = torch.zeros(dim, dim, dtype=torch.float64, device=device)   # view difference, per batch, centered
+    dof, dof_md = 0, 0
+    batch_means = []
+
     ## Keep track of values
     pos_buffer = []
     neg_buffer = []
@@ -61,11 +61,14 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
     ## For gathering
     world = dist.get_world_size()
 
+    def _centered_scatter(x):
+        xc = x - x.mean(0)
+        return xc.T @ xc
+
     ## loop over buffer
     for emb_cat_cpu in buffer:
 
-        z_cat = emb_cat_cpu.to(device)
-        
+        z_cat = emb_cat_cpu.to(device)        
         B = z_cat.shape[0]//2
 
         ## Optionally normalize
@@ -79,19 +82,28 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         z_i_all, z_j_all = torch.cat(gi), torch.cat(gj)
         N = z_i_all.shape[0]
 
-        ## Compare different views
-        m = 0.5 * (z_i_all + z_j_all).double()
-        d = 0.5 * (z_i_all - z_j_all).double()
-        ssum_m += m.sum(0); smat_m += m.T @ m
-        ssum_d += d.sum(0); smat_d += d.T @ d
+        ## Within-group covariance: each view centered separately
+        zi, zj = z_i_all.double(), z_j_all.double()
+        smat += _centered_scatter(zi) + _centered_scatter(zj)
+        dof += 2 * (N - 1)
 
-        z_all = torch.cat([z_i_all, z_j_all], dim=0)
+        ## View average and difference, centered per batch
+        m = 0.5 * (zi + zj)
+        d = 0.5 * (zi - zj)
+        smat_m += _centered_scatter(m)
+        smat_d += _centered_scatter(d)
+        dof_md += N - 1
+
+        ## Batch mean (both views) for motion tracking
+        batch_means.append(m.mean(0))
+        
         
         #######################
         ### Geometry metrics ##
         #######################
 
         if sim_stats:
+            z_all = torch.cat([z_i_all, z_j_all], dim=0)
             sim = z_all @ z_all.t()
             idx = torch.arange(2*N, device=device)
             pos_idx = (idx + N) % (2*N)
@@ -105,45 +117,53 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
             negmean_buffer.append(finite.mean())
             del sim
         
-        #######################
-        # Effective dimension #
-        #######################
+    #######################
+    # Effective dimension #
+    #######################
 
-        zd = z_all.double()
-        ssum += zd.sum(0)
-        smat += zd.T @ zd
-        n += zd.shape[0]
-        
-    ## Now calculate the covariance info
-    mu = ssum / n
-    cov = (smat - n * torch.outer(mu, mu)) / (n - 1)
-    eigvals = torch.linalg.eigvalsh(cov).clamp(min=0)
-    deff = (eigvals.sum() ** 2) / (eigvals.pow(2).sum())
-    l1_ratio = eigvals.max() / eigvals.sum()
+    def _spectrum(s, n_dof):
+        return torch.linalg.eigvalsh(s / n_dof).clamp_min(0)
+
+    eigvals = _spectrum(smat, dof)
+    deff = eigvals.sum() ** 2 / eigvals.pow(2).sum()
+    l1_ratio = eigvals[-1] / eigvals.sum()
 
     ## RankMe
     s = eigvals.sqrt()
     p = s / s.sum() + 1e-7
     rankme = torch.exp(-(p * p.log()).sum())
 
-    def _l1(ssum, smat, n):
-        mu = ssum / n
-        c = (smat - n * torch.outer(mu, mu)) / (n - 1)
-        e = torch.linalg.eigvalsh(c).clamp_min(0)
-        return e[-1] / e.sum()
+    ## View-average and view-difference top-eigenvalue ratios
+    ev_m = _spectrum(smat_m, dof_md)
+    ev_d = _spectrum(smat_d, dof_md)
+        
+    ##########################
+    # Motion of the mean     #
+    ##########################
 
-    ## Calculate mean and different l1_ratio between the two views
-    mean_l1_ratio = _l1(ssum_m, smat_m, n // 2)
-    diff_l1_ratio = _l1(ssum_d, smat_d, n // 2)
-    
+    nan = float("nan")
+    mu = torch.stack(batch_means)                   # (n_batches, dim)
+    mean_norm = mu.norm(dim=1).mean().item()
+    mean_step, mean_cos = nan, nan
+    if mu.shape[0] >= 2:
+        steps = mu[1:] - mu[:-1]
+        # Noise floor: each batch mean has E||noise||^2 ~ tr(C)/N_batch.
+        floor_sq = 2.0 * ev_m.sum() / N
+        step_sq = steps.pow(2).sum(dim=1).mean()
+        mean_step = (step_sq - floor_sq).clamp_min(0).sqrt().item()
+        if steps.shape[0] >= 2:
+            mean_cos = F.cosine_similarity(steps[1:], steps[:-1], dim=1).mean().item()
     
     ## Return without sim_stats
     out = {
         "deff": deff.item(),
         "rankme": rankme.item(),
-        "l1_ratio": l1_ratio,
-        "l1_ratio_mean": mean_l1_ratio,
-        "l1_ratio_diff": diff_l1_ratio,        
+        "l1_ratio": l1_ratio.item(),
+        "l1_ratio_mean": (ev_m[-1] / ev_m.sum()).item(),
+        "l1_ratio_diff": (ev_d[-1] / ev_d.sum()).item(),
+        "mean_norm": mean_norm,     # size of the batch mean
+        "mean_step": mean_step,     # displacement of the mean between consecutive steps
+        "mean_cos": mean_cos,       # ~-0.5 noise, ~0 jitter, ~+1 consistent drift
         **{
             f"lambda{i}": val.item()
             for i, val in enumerate(eigvals.flip(0)[:10])
@@ -164,6 +184,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
             "gap": gap.mean().item(),
             "gap_std": gap.std(unbiased=False).item(),
         })
+        
     return out
 
 def simclr_geometry_metrics(buffer, device, normalize=True):
