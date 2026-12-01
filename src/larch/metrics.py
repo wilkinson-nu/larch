@@ -87,6 +87,9 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         smat += _centered_scatter(zi) + _centered_scatter(zj)
         dof += 2 * (N - 1)
 
+        ## Per-batch top eigenvalue of view 1, defined exactly as in the loss
+        top1_per_batch.append(torch.linalg.eigvalsh(si / (N - 1))[-1])
+
         ## View average and difference, centered per batch
         m = 0.5 * (zi + zj)
         d = 0.5 * (zi - zj)
@@ -96,7 +99,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
         ## Batch mean (both views) for motion tracking
         batch_means.append(m.mean(0))
-        
+        top1_per_batch = []     # lambda_max of each batch's view-1 covariance (matches the loss)
         
         #######################
         ### Geometry metrics ##
@@ -164,6 +167,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         "mean_norm": mean_norm,     # size of the batch mean
         "mean_step": mean_step,     # displacement of the mean between consecutive steps
         "mean_cos": mean_cos,       # ~-0.5 noise, ~0 jitter, ~+1 consistent drift
+        "lambda0_perbatch": torch.stack(top1_per_batch).mean().item(),
         **{
             f"lambda{i}": val.item()
             for i, val in enumerate(eigvals.flip(0)[:10])
