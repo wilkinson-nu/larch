@@ -73,8 +73,6 @@ class VICRegLossModDistributed(nn.Module):
         eps=1e-4,
         strat_lambda=0.0,       # 0 = standard VICReg; 1 = fully chunked variance
         strat_chunks=8,         # K: number of occupancy-quantile chunks per global batch
-        eig_coeff=0.0,
-        eig_iters=2
     ):
         super().__init__()
         self.sim_coeff = sim_coeff
@@ -83,21 +81,6 @@ class VICRegLossModDistributed(nn.Module):
         self.eps = eps
         self.strat_lambda = strat_lambda
         self.strat_chunks = strat_chunks
-        self.eig_coeff = eig_coeff
-        self.eig_iters = eig_iters
-        self.eig_cap = 5
-        self.eig_ramp_start = 0
-        self.eig_ramp_end = 1000
-        
-    def _eig_coeff_at(self, global_step):
-        if global_step is None:
-            return self.eig_coeff
-        if global_step < self.eig_ramp_start:
-            return 0.0
-        if global_step >= self.eig_ramp_end:
-            return self.eig_coeff
-        frac = (global_step - self.eig_ramp_start) / (self.eig_ramp_end - self.eig_ramp_start)
-        return self.eig_coeff * frac
         
     @staticmethod
     def off_diagonal(x):
@@ -122,13 +105,6 @@ class VICRegLossModDistributed(nn.Module):
         corr = xc.T @ xc / max(n - 1, 1)
         return self.off_diagonal(corr).pow(2).sum() / d
 
-    def _spectral_hinge(self, x):
-        n = x.shape[0]
-        xc = x - x.mean(dim=0)
-        cov = xc.T @ xc / max(n - 1, 1)
-        ev = torch.linalg.eigvalsh(cov.double()).float()
-        return F.relu(ev - self.eig_cap).pow(2).sum(), ev.detach()
-    
     def _gather_no_grad(self, x):
         if not (dist.is_available() and dist.is_initialized()): return x
         out = [torch.empty_like(x) for _ in range(dist.get_world_size())]
@@ -148,7 +124,7 @@ class VICRegLossModDistributed(nn.Module):
         return var_per_chunk.mean(), var_per_chunk, torch.stack(key_std)
 
     ## This now requires a key to be given for stratifying the number of events into sub-batches
-    def forward(self, emb_cat, strat_key, global_step=None):
+    def forward(self, emb_cat, strat_key):
         assert emb_cat.shape[0] % 2 == 0
 
         batch_size = emb_cat.shape[0] // 2
@@ -166,13 +142,6 @@ class VICRegLossModDistributed(nn.Module):
         cov_global = self._cov_penalty(z1_all) + self._cov_penalty(z2_all)
         corr_global = self._corr_penalty(z1_all) + self._corr_penalty(z2_all)        
 
-        ## Eigenvalue calculation
-        eig_coeff = self._eig_coeff_at(global_step)
-        with torch.set_grad_enabled(self.eig_coeff > 0.0):
-            s1, ev1 = self._spectral_hinge(z1_all)
-            s2, ev2 = self._spectral_hinge(z2_all)
-        eig_loss = s1 + s2
-        
         ## Now deal with the stratified sub-batches
         lam = self.strat_lambda
         assert strat_key.shape[0] == batch_size
@@ -189,7 +158,6 @@ class VICRegLossModDistributed(nn.Module):
             self.sim_coeff * invariance_loss
             + self.std_coeff * variance_loss
             + self.cov_coeff * corr_global
-            + eig_coeff * eig_loss
         )
 
         ## Check whether an additional term would be useful
@@ -208,9 +176,6 @@ class VICRegLossModDistributed(nn.Module):
             "variance_excess": excess.detach(),
             "cov_global": cov_global.detach(),
             "corr_global": corr_global.detach(),            
-            "eig_top1": ev1[-1], "eig_top2": ev1[-2], "eig_top5": ev1[-5],
-            "eig_n_above_cap": (ev1 > self.eig_cap).sum().float(),
-            "eig_loss": eig_loss.detach(),
         }
 
         ## Track what is happening for each chunk
@@ -221,7 +186,6 @@ class VICRegLossModDistributed(nn.Module):
         terms = {"inv": self.sim_coeff * invariance_loss,
                  "var": self.std_coeff * variance_loss,
                  "cov": self.cov_coeff * corr_global}
-        if self.eig_coeff > 0: terms["eig"]= eig_coeff * eig_loss
             
         for k, t in terms.items():
             g, = torch.autograd.grad(t, emb_cat, retain_graph=True, allow_unused=True)
