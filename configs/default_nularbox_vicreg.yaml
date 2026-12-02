@@ -73,7 +73,6 @@ proj_act: leakyrelu
 vicreg_sim_coeff: 25.0
 vicreg_std_coeff: 25.0
 vicreg_cov_coeff: 1.0
-vicreg_eig_coeff: 0
 vicreg_strat_lambda: 0.0
 vicreg_strat_nchunks: -1
 
