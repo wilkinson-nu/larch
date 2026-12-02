@@ -51,11 +51,13 @@ def get_opt_and_sched(args, encoder, heads, total_steps, world_size, print_debug
                                          lr_min=corr_lr*args.final_lr_frac)
     elif args.scheduler == "wsd":
         steps_per_epoch = total_steps // args.nepoch
+        decay_start = None if not args.decay_start_epoch else args.decay_start_epoch*steps_per_epoch
+        warmup_steps = min(args.warmup_epochs*steps_per_epoch, total_steps)
         scheduler = LARS_WSDScheduler(optimizer,
                                       lr_max=corr_lr,
-                                      warmup_steps=args.warmup_epochs*steps_per_epoch,
+                                      warmup_steps=warmup_steps,
                                       total_steps=total_steps,
-                                      decay_start=args.decay_start_epoch*steps_per_epoch,
+                                      decay_start=decay_start,
                                       lr_min=corr_lr * args.final_lr_frac,
                                       shape=args.decay_shape)
 
