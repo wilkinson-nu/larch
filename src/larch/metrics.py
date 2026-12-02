@@ -52,7 +52,8 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
     smat_d = torch.zeros(dim, dim, dtype=torch.float64, device=device)   # view difference, per batch, centered
     dof, dof_md = 0, 0
     batch_means = []
-
+    top1_per_batch = [] # lambda_max of each batch's view-1 covariance (matches the loss)
+    
     ## Keep track of values
     pos_buffer = []
     neg_buffer = []
@@ -84,7 +85,8 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
         ## Within-group covariance: each view centered separately
         zi, zj = z_i_all.double(), z_j_all.double()
-        smat += _centered_scatter(zi) + _centered_scatter(zj)
+        si, sj = _centered_scatter(zi), _centered_scatter(zj)
+        smat += si + sj
         dof += 2 * (N - 1)
 
         ## Per-batch top eigenvalue of view 1, defined exactly as in the loss
@@ -99,7 +101,6 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
         ## Batch mean (both views) for motion tracking
         batch_means.append(m.mean(0))
-        top1_per_batch = []     # lambda_max of each batch's view-1 covariance (matches the loss)
         
         #######################
         ### Geometry metrics ##
