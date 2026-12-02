@@ -131,27 +131,29 @@ class LARS(torch.optim.Optimizer):
 
                 if collect_stats:
                     name = names[param_idx] if names is not None else f"group{group_idx}_param{param_idx}"
-                    scaled_update_norm = torch.norm(update)
                     post_sq = p.double().pow(2).sum()
-                    log_r = 0.5 * torch.log(post_sq / pre_sq.clamp_min(1e-300))
-                    group_stats.append({
-                        "pid": id(p),
+
+                    if lars_exclude:
+                        fallback = post_sq.new_zeros(())
+                    elif torch.is_tensor(valid):
+                        fallback = valid.logical_not()
+                    else:
+                        fallback = post_sq.new_full((), not valid)
+
+                    group_stats.append((id(p), {                        
                         "name": name,
-                        "weight_norm": weight_norm.item(),
-                        "grad_norm": grad_norm.item(),
-                        "trust_ratio": trust_ratio.item(),
-                        "relative_step": relative_step.item() if weight_norm > 0 else float("nan"),
-                        "momentum_amplification": (buf_norm / scaled_update_norm.clamp_min(1e-12)).item(),
-                        "decay_ratio": (weight_decay * weight_norm / grad_norm.clamp_min(1e-12)).item(),
-                        "radial_cos": radial_cos.item(),
-                        "fallback": bool(not lars_exclude and not valid),
-                        "post_abs_max": p.abs().max().item(),
-                        "sq": post_sq.item(),
-                        "init_sq": state["init_sq"].double().item(),
-                        "pre_sq": pre_sq.item(),
-                        "log_r": log_r.item() if pre_sq > 0 else float("nan"),
-                    })
-                    
+                        "weight_norm": weight_norm,
+                        "grad_norm": grad_norm,
+                        "relative_step": torch.where(weight_norm > 0, relative_step, float("nan")),
+                        "decay_ratio": weight_decay * weight_norm / grad_norm.clamp_min(1e-12),
+                        "radial_cos": radial_cos,
+                        "trust_ratio": trust_ratio,
+                        "sq": post_sq,
+                        "init_sq": state["init_sq"],
+                        "pre_sq": pre_sq,
+                        "fallback": fallback,
+                    }))                        
+                        
             self.last_stats[group_idx] = group_stats
 
             
