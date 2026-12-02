@@ -276,19 +276,34 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
     # Snapshot medians from the most recent step.
     snapshot = defaultdict(lambda: defaultdict(list))
     totals = defaultdict(lambda: [0.0, 0.0, 0.0, 0])  # sq, init_sq, pre_sq, fallback count
-    for stats in optimizer.last_stats.values():
-        for s in stats:
-            f = fields.get(s["pid"], unlabelled)
+
+    entries = [
+        (pid, stats)
+        for group_stats in optimizer.last_stats.values()
+        for pid, stats in group_stats
+    ]
+    
+    if entries:
+        rows = torch.stack([
+            torch.stack(tuple(stats.values()))
+            for _, stats in entries
+        ]).cpu().tolist()
+
+        for (pid, stats), row in zip(entries, rows):
+            s = dict(zip(stats, row))
+            f = fields.get(pid, unlabelled)
+
             for key in view_keys(f):
                 for q in ("relative_step", "decay_ratio", "radial_cos"):
                     snapshot[key][q].append(s[q])
-                if f["group"] != "omit":   # trust ratio is fixed at 1 in the omit group
+                if f["group"] != "omit":
                     snapshot[key]["trust_ratio"].append(s["trust_ratio"])
+
                 t = totals[key]
                 t[0] += s["sq"]
                 t[1] += s["init_sq"]
                 t[2] += s["pre_sq"]
-                t[3] += s["fallback"]
+                t[3] += int(s["fallback"])
 
     # Aggregate quantities: sums over every tensor in the view.
     for key, (sq, init_sq, pre_sq, n_fallback) in totals.items():
