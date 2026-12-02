@@ -85,12 +85,11 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
         ## Within-group covariance: each view centered separately
         zi, zj = z_i_all.double(), z_j_all.double()
-        si, sj = _centered_scatter(zi), _centered_scatter(zj)
-        smat += si + sj
+        smat += _centered_scatter(zi), _centered_scatter(zj)
         dof += 2 * (N - 1)
 
         ## Per-batch top eigenvalue of view 1, defined exactly as in the loss
-        top1_per_batch.append(torch.linalg.eigvalsh(si / (N - 1))[-1])
+        top1_per_batch.append(torch.linalg.eigvalsh(xci @ xci.T / (N - 1))[-1])
 
         ## View average and difference, centered per batch
         m = 0.5 * (zi + zj)
