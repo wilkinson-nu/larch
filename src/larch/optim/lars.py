@@ -141,7 +141,6 @@ class LARS(torch.optim.Optimizer):
                         fallback = post_sq.new_full((), not valid)
 
                     group_stats.append((id(p), {                        
-                        "name": name,
                         "weight_norm": weight_norm,
                         "grad_norm": grad_norm,
                         "relative_step": torch.where(weight_norm > 0, relative_step, float("nan")),
