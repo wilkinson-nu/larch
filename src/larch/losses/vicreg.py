@@ -175,7 +175,8 @@ class VICRegLossModDistributed(nn.Module):
             "variance_gap": (var_chunk - var_global).detach(),
             "variance_excess": excess.detach(),
             "cov_global": cov_global.detach(),
-            "corr_global": corr_global.detach(),            
+            "corr_global": corr_global.detach(),
+            "nhits_max": key_all.max().detach(),
         }
 
         ## Track what is happening for each chunk
