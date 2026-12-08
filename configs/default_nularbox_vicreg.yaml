@@ -47,6 +47,7 @@ enc_final_stem_stride: 2
 enc_stem_pool: "none"
 enc_stem_deep: 1
 enc_layer1_norm: 1
+enc_ln: 0
 enc_final_linear: -1       # -1 -> no extra linear layer
 enc_stem_channels: 64
 

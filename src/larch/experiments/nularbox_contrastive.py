@@ -696,6 +696,7 @@ def build_parser():
     parser.add_argument('--enc_stem_pool', type=str)
     parser.add_argument('--enc_stem_deep', type=int, choices=[0,1])
     parser.add_argument('--enc_layer1_norm', type=int, choices=[0,1])
+    parser.add_argument('--enc_ln', type=int, choices=[0,1])
     parser.add_argument('--enc_final_linear', type=int)
     parser.add_argument('--enc_stem_channels', type=int)
 

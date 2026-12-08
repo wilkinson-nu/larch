@@ -6,6 +6,7 @@ from collections import OrderedDict
 from larch.models.resnetv2_blocks import PreActBasicBlock, PreActBottleneck
 from larch.models.resnetv1_blocks import BasicBlock, Bottleneck
 from larch.models.gem import MinkowskiGlobalGeM
+from larch.models.ln import MinkowskiLayerNorm
 
 ## This is taken from the MinkowskiEngine implementation, but modified for v2 blocks
 ## Some inspiration + error checking against https://github.com/kuangliu/pytorch-cifar/blob/master/models/preact_resnet.py
@@ -29,6 +30,7 @@ class ResNetBase(nn.Module):
                  bottleneck_dim=-1,
                  stem_channels=-1,
                  bn_momentum=0.1,
+                 layer_norm = False,
                  D=2):
         nn.Module.__init__(self)
         self.D = D
@@ -46,6 +48,7 @@ class ResNetBase(nn.Module):
         self.bottleneck_dim = bottleneck_dim
         self.stem_channels = stem_channels
         self.bn_momentum = bn_momentum
+        self.layer_norm = layer_norm
         
         ## Pooling options
         if self.pool == "max":
@@ -90,7 +93,10 @@ class ResNetBase(nn.Module):
         stem = OrderedDict()
         stem['conv1'] = ME.MinkowskiConvolution(in_channels=1, out_channels=self.stem_channels, kernel_size=3, stride=self.init_stem_stride, dimension=self.D)
         if self.stem_norm:
-            stem['norm1'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
+            if self.layer_norm:
+                stem['norm1'] = MinkowskiLayerNorm(self.stem_channels)
+            else:
+                stem['norm1'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
         stem['act1'] = self.act_fn
 
         ## Option of having a pooling layer or an extra downsampling convolution
@@ -123,13 +129,25 @@ class ResNetBase(nn.Module):
         
         ## As is common for ResNet implementations, use 3 3x3 convoutions instead of an initial 7x7 one
         stem['conv1'] = ME.MinkowskiConvolution(in_channels=1, out_channels=self.stem_channels, kernel_size=3, stride=self.init_stem_stride, dimension=self.D)
-        if self.stem_norm: stem['norm1'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
+        if self.stem_norm:
+            if self.layer_norm:
+                stem['norm1'] = MinkowskiLayerNorm(self.stem_channels)
+            else:
+                stem['norm1'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
         stem['act1'] = self.act_fn
         stem['conv2'] = ME.MinkowskiConvolution(in_channels=self.stem_channels, out_channels=self.stem_channels, kernel_size=3, stride=1, dimension=self.D)
-        if self.stem_norm: stem['norm2'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
+        if self.stem_norm:
+            if self.layer_norm:
+                stem['norm2'] = MinkowskiLayerNorm(self.stem_channels)
+            else:
+                stem['norm2'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
         stem['act2'] = self.act_fn
         stem['conv3'] = ME.MinkowskiConvolution(in_channels=self.stem_channels, out_channels=self.stem_channels, kernel_size=3, stride=1, dimension=self.D)
-        if self.stem_norm: stem['norm3'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
+        if self.stem_norm:
+            if self.layer_norm:
+                stem['norm3'] = MinkowskiLayerNorm(self.stem_channels)
+            else:
+                stem['norm3'] = ME.MinkowskiBatchNorm(self.stem_channels, momentum=self.bn_momentum)
         stem['act3'] = self.act_fn
         
         ## Option of having a pooling layer or an extra downsampling convolution
@@ -184,9 +202,13 @@ class ResNetBase(nn.Module):
                 ME.utils.kaiming_normal_(m.kernel, mode="fan_out", nonlinearity="relu")
 
             if isinstance(m, ME.MinkowskiBatchNorm):
-                nn.init.constant_(m.bn.weight, 1)
-                nn.init.constant_(m.bn.bias, 0)
-            
+                nn.init.ones_(m.bn.weight)
+                nn.init.zeros_(m.bn.bias)
+
+            if isinstance(m, nn.LayerNorm) and m.elementwise_affine:
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+                
             if isinstance(m, nn.Linear):
                 nn.init.orthogonal_(m.weight)
                 if m.bias is not None:
@@ -216,6 +238,7 @@ class ResNetBase(nn.Module):
                 apply_norm=apply_bn,
                 enc_act=self.enc_act,
                 bn_momentum = self.bn_momentum,
+                layer_norm = self.layer_norm,
                 dimension=self.D
             ))
             self.inplanes = planes * block.expansion
@@ -265,10 +288,11 @@ class ResNetBase(nn.Module):
     def residual_gammas(self):
         for m in self.modules():
             norm = getattr(m, "residual_norm", None)
-            if norm is not None:
-                yield norm.bn.weight
-    
+            if norm is None: continue
+            inner = getattr(norm, "bn", None) or getattr(norm, "ln", None) or norm
+            yield inner.weight
 
+            
 class ResNet18v2(ResNetBase):
     BLOCK = PreActBasicBlock
     INIT_DIM=64
@@ -344,6 +368,7 @@ def get_encoder(args):
     res_pool = bool(getattr(args, "enc_res_pool", 0))
     final_pool = getattr(args, "enc_arch_pool", "avg")
     layer1_norm = bool(getattr(args, "enc_layer1_norm", 1))
+    layer_norm = bool(getattr(args, "enc_ln", 0))
     bottleneck_dim = getattr(args, "enc_final_linear", -1)
     enc_act = getattr(args, "enc_act", "relu")
     stem_channels = getattr(args, "enc_stem_channels", -1)
@@ -382,6 +407,7 @@ def get_encoder(args):
                   res_pool=res_pool,
                   pool=final_pool,
                   layer1_norm=layer1_norm,
+                  layer_norm=layer_norm,
                   bottleneck_dim=bottleneck_dim,
                   stem_channels=stem_channels)
     
@@ -400,6 +426,7 @@ ENCODER_ARG_KEYS = (
     "enc_stem_pool",
     "enc_stem_deep",
     "enc_layer1_norm",
+    "enc_layer_norm",
     "enc_final_linear",
     "enc_stem_channels",
     "out_image_size",

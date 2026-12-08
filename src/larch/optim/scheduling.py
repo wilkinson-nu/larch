@@ -19,6 +19,10 @@ def get_opt_and_sched(args, encoder, heads, total_steps, world_size, print_debug
     wd_scheduler = None
     optimizer    = None
 
+    omit_adam_lr=getattr(args, "omit_adam_lr", None)
+    if omit_adam_lr is not None and omit_adam_lr < 0:
+        omit_adam_lr = None
+
     ## Sort out the parameter groups
     param_groups = build_param_groups(encoder,
                                       heads,
@@ -26,7 +30,7 @@ def get_opt_and_sched(args, encoder, heads, total_steps, world_size, print_debug
                                       bool(args.weight_decay_head),
                                       args.non_lars_lr_scale,
                                       args.non_lars_weight_decay,
-                                      omit_adam_lr=getattr(args, "omit_adam_lr", None),
+                                      omit_adam_lr=omit_adam_lr,
                                       print_debug=print_debug)
     
     ## Sort out the optimizer (one for each GPU...)
