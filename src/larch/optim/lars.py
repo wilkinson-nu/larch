@@ -254,7 +254,7 @@ class LARS_WSDScheduler:
             raise ValueError(f"Inconsistent warmup steps with checkpoint ({sd['warmup_steps']})")
         if not isclose(sd["lr_max"], self.lr_max, rel_tol=1e-6):
             raise ValueError(f"Inconsistent lr_max with checkpoint ({sd['lr_max']:.6g})")
-        if self.decay_start is not None and step != self.decay_start:
+        if self.decay_start is not None and step > self.decay_start:
             raise ValueError(f"Mismatch between decay start ({self.decay_start}) and checkpoint step decay_start ({step})")
         if step >= self.total_steps:
             raise ValueError(f"Checkpoint step ({step}) >= total_steps ({self.total_steps})")
