@@ -1,6 +1,7 @@
 import torch
 from pathlib import Path
 import os
+from collections import defaultdict
 
 from larch.distributed import unwrap
 
@@ -26,7 +27,7 @@ def load_checkpoint(encoder, heads, optimizer, scheduler, state_file_name):
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
     
     for	name, head in heads.items():
-        unwrap(head).load_state_dict(f'{name}_head_state_dict')
+        unwrap(head).load_state_dict(checkpoint[f'{name}_head_state_dict'])
 
     metrics = defaultdict(list, checkpoint.get("metrics", {}))
     return checkpoint['epoch'] + 1, metrics
