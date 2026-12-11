@@ -20,8 +20,6 @@ def load_checkpoint(encoder, heads, optimizer, scheduler, state_file_name):
     checkpoint = torch.load(state_file_name, map_location='cpu')
     unwrap(encoder).load_state_dict(checkpoint['encoder_state_dict'])
     optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    torch.set_rng_state(checkpoint['rng_state'].cpu())
-    torch.cuda.set_rng_state_all(checkpoint['cuda_rng_state'])
 
     if scheduler is not None:
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
@@ -37,8 +35,6 @@ def save_checkpoint(encoder, heads, optimizer, scheduler, state_file_name, epoch
     state_dict = {
         'epoch': epoch,
         'encoder_state_dict': unwrap(encoder).state_dict(),
-        'rng_state': torch.get_rng_state(),
-        'cuda_rng_state': torch.cuda.get_rng_state_all(),
         'metrics': dict(metrics),
         'args':vars(args)
     }

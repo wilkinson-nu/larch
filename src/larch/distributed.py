@@ -33,7 +33,13 @@ class GatherLayer(torch.autograd.Function):
         all_grads = torch.stack(grads)
         dist.all_reduce(all_grads)
         return all_grads[dist.get_rank()]
-        
+
+def seed_rank(seed, rank, epoch=0):
+    s = int(np.random.SeedSequence([seed, rank, epoch]).generate_state(1)[0])
+    torch.manual_seed(s)            # seeds CPU and all CUDA devices
+    np.random.seed(s % 2**32)
+    random.seed(s)
+    
 def setup_distributed_runtime(
     rank,
     local_rank,
@@ -56,10 +62,7 @@ def setup_distributed_runtime(
     )
 
     ## Seeding on each rank
-    seed = seed + rank
-    torch.manual_seed(seed)
-    np.random.seed(seed % (2**32))
-    random.seed(seed)
+    seed_rank(seed, rank)
 
     ## DataLoader workers get one thread, so reserve the remaining CPUs for the main process
     cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", 1))

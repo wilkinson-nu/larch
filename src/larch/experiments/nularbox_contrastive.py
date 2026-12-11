@@ -42,7 +42,7 @@ from larch.evaluation.knn import run_knn_probes, log_knn_results
 from larch.evaluation.regression import run_regression_probes, log_regression_results
 
 ## Utilities for multi-rank training
-from larch.distributed import setup_distributed_runtime, print0, unwrap
+from larch.distributed import setup_distributed_runtime, print0, unwrap, seed_rank
 
 ## Checkpointing
 from larch.training.checkpointing import load_pretrained, load_checkpoint, save_checkpoint
@@ -233,6 +233,7 @@ def run_training(rank, local_rank, world_size, args):
 
     if args.resume_from:
         start_epoch, metrics = load_checkpoint(encoder, heads, optimizer, scheduler, args.resume_from)
+        seed_rank(args.seed, rank, start_epoch)
         global_iter = start_epoch * nbatches
         print0(f"Restarting from epoch {start_epoch} (step {global_iter})")
 
