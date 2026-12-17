@@ -25,8 +25,18 @@ class LARS(torch.optim.Optimizer):
         self.last_stats = {}
         # id(p) -> tensor([relative_step, grad_norm])
         self.interval_max = {}
-
+        # group_idx -> (ids tuple, (P, 2) running max)
+        self._imax = {}
+        
+    def _flush(self, ids, vals):
+        for pid, row in zip(ids, vals.unbind(0)):
+            prev = self.interval_max.get(pid)
+            self.interval_max[pid] = row if prev is None else torch.maximum(prev, row)
+        
     def pop_interval_max(self):
+        for ids, vals in self._imax.values():
+            self._flush(ids, vals)
+        self._imax = {}
         out, self.interval_max = self.interval_max, {}
         return out        
         
@@ -37,123 +47,132 @@ class LARS(torch.optim.Optimizer):
         collect_stats = getattr(self, "collect_stats", False)
         self.last_stats = {}
 
-        for group_idx, group in enumerate(self.param_groups):
+        for gi, group in enumerate(self.param_groups):
             lr = group["lr"]
             momentum = group["momentum"]
-            weight_decay = group["weight_decay"]
-            trust_coef = group["trust_coef"]
+            wd = group["weight_decay"]
+            tc = group["trust_coef"]
             eps = group["eps"]
             lars_exclude = group.get("lars_exclude", False)
-            names = group.get("names")
             use_adam = group.get("adam", False)
-            
-            ## Statistics for each parameter group
-            group_stats = []
 
-            for param_idx, p in enumerate(group["params"]):
-                if p.grad is None:
-                    continue
+            params = [p for p in group["params"] if p.grad is not None]
+            if not params:
+                self.last_stats[gi] = []
+                continue
+            grads = [p.grad for p in params]
+            states = [self.state[p] for p in params]
 
-                ## Get the gradient norm before scaling
-                grad_norm = torch.norm(p.grad)
-                weight_norm = torch.norm(p)
-                ## Only applied to LARS scaling to requested layers
-                trust_ratio = torch.ones_like(weight_norm)
-                
-                state = self.state[p]
-                if "init_sq" not in state:
-                    state["init_sq"] = p.detach().double().pow(2).sum()
+            ## Only for the first step
+            for p, s in zip(params, states):
+                if "init_sq" not in s:
+                    s["init_sq"] = p.detach().double().pow(2).sum()
 
-                if use_adam:
-                    b1, b2 = group["adam_betas"]
-                    if "exp_avg" not in state:
-                        state["adam_t"] = 0
-                        state["exp_avg"] = torch.zeros_like(p)
-                        state["exp_avg_sq"] = torch.zeros_like(p)
-                    state["adam_t"] += 1
-                    t = state["adam_t"]
-                    state["exp_avg"].mul_(b1).add_(p.grad, alpha=1 - b1)
-                    state["exp_avg_sq"].mul_(b2).addcmul_(p.grad, p.grad, value=1 - b2)
-                    denom = (state["exp_avg_sq"] / (1 - b2**t)).sqrt_().add_(eps)
-                    buf = (state["exp_avg"] / (1 - b1**t)) / denom
+            grad_norm = torch.stack(torch._foreach_norm(grads))
+            weight_norm = torch.stack(torch._foreach_norm(params))
+            trust_ratio = torch.ones_like(weight_norm)
+            valid = None
 
-                    ## This is just to use the same logging later
-                    update = buf
+            if use_adam:
+                b1, b2 = group["adam_betas"]
+                for p, s in zip(params, states):
+                    if "exp_avg" not in s:
+                        s["adam_t"] = 0
+                        s["exp_avg"] = torch.zeros_like(p)
+                        s["exp_avg_sq"] = torch.zeros_like(p)
+                    s["adam_t"] += 1
+                m = [s["exp_avg"] for s in states]
+                v = [s["exp_avg_sq"] for s in states]
+                bc1 = [1 - b1 ** s["adam_t"] for s in states]
+                bc2 = [1 - b2 ** s["adam_t"] for s in states]
+                torch._foreach_mul_(m, b1)
+                torch._foreach_add_(m, grads, alpha=1 - b1)
+                torch._foreach_mul_(v, b2)
+                torch._foreach_addcmul_(v, grads, grads, value=1 - b2)
+                denom = torch._foreach_div(v, bc2)
+                torch._foreach_sqrt_(denom)
+                torch._foreach_add_(denom, eps)
+                bufs = torch._foreach_div(m, bc1)
+                torch._foreach_div_(bufs, denom)
 
-                    ## Decoupled (AdamW) weights
-                    if weight_decay != 0.0:
-                        p.mul_(1 - lr * weight_decay)
-
-                else: ## (LARS or SGD)
-
-                    ## Weight decay, BEFORE getting the update norm
-                    update = p.grad
-                    if weight_decay != 0.0:
-                        update = update.add(p, alpha=weight_decay)
-                    update_norm = torch.norm(update)
-
-                    ## Actually LARS
-                    if not lars_exclude:
+                ## Decoupled (AdamW) weight decay
+                if wd != 0.0:
+                    torch._foreach_mul_(params, 1 - lr * wd)
                     
-                        # A trust ratio of one is the fallback for zero-norm
-                        # weights or updates, allowing zero-initialized tensors
-                        # to begin learning.
-                        valid = (weight_norm > 0) & (update_norm > 0)
-                        trust_ratio = torch.where(valid, trust_coef * weight_norm / (update_norm + eps), trust_ratio)
-                        update = update.mul(trust_ratio)
-                
-                    if "momentum_buffer" not in state:
-                        buf = state["momentum_buffer"] = update.detach().clone()
-                    else:
-                        buf = state["momentum_buffer"]
-                        buf.mul_(momentum).add_(update)
+            else: ## (LARS or SGD)
 
-                buf_norm = torch.norm(buf)
+                ## Weight decay, BEFORE getting the update norm
+                updates = torch._foreach_add(grads, params, alpha=wd) if wd != 0.0 else grads
 
-                # Keep track of the maximum values between logging steps
-                step_norm = lr * buf_norm
-                relative_step = torch.where(
-                    weight_norm > 0, step_norm / weight_norm.clamp_min(1e-12),
-                    torch.zeros_like(step_norm))
-                current = torch.stack([relative_step, grad_norm])
-                prev = self.interval_max.get(id(p))
-                self.interval_max[id(p)] = current if prev is None else torch.maximum(prev, current)
-                
-                # Needs the pre-update weights. The applied update is -lr * buf,
-                # so a positive value means the step increases ||p||.
-                if collect_stats:
-                    pre_sq = p.double().pow(2).sum()
-                    radial_cos = -torch.dot(buf.flatten(), p.flatten()) / (
-                        buf_norm * weight_norm).clamp_min(1e-12)
-                
-                # Apply update
-                p.add_(buf, alpha=-lr)
+                ## Init for the first step again
+                for p, s in zip(params, states):
+                    if "momentum_buffer" not in s:
+                        s["momentum_buffer"] = torch.zeros_like(p)
+                bufs = [s["momentum_buffer"] for s in states]
+                torch._foreach_mul_(bufs, momentum)
+                if lars_exclude:
+                    torch._foreach_add_(bufs, updates)
+                else:
+                    ## Default to a trust ratio of 1 for zero-norm weights or updates,
+                    ## allowing zero-initialized tensors to begin learning
+                    update_norm = torch.stack(torch._foreach_norm(updates))
+                    valid = (weight_norm > 0) & (update_norm > 0)
+                    trust_ratio = torch.where(
+                        valid, tc * weight_norm / (update_norm + eps), trust_ratio)
+                    # per-tensor trust ratios stay on device: one fused kernel each
+                    for b, u, q in zip(bufs, updates, trust_ratio.unbind()):
+                        b.addcmul_(u, q)
 
-                if collect_stats:
-                    name = names[param_idx] if names is not None else f"group{group_idx}_param{param_idx}"
-                    post_sq = p.double().pow(2).sum()
+            buf_norm = torch.stack(torch._foreach_norm(bufs))
 
-                    if lars_exclude:
-                        fallback = post_sq.new_zeros(())
-                    elif torch.is_tensor(valid):
-                        fallback = valid.logical_not()
-                    else:
-                        fallback = post_sq.new_full((), not valid)
+            # Keep track of the maximum values between logging steps
+            relative_step = torch.where(
+                weight_norm > 0, lr * buf_norm / weight_norm.clamp_min(1e-12),
+                torch.zeros_like(buf_norm))
 
-                    group_stats.append((id(p), {                        
-                        "weight_norm": weight_norm,
-                        "grad_norm": grad_norm,
-                        "relative_step": torch.where(weight_norm > 0, relative_step, float("nan")),
-                        "decay_ratio": weight_decay * weight_norm / grad_norm.clamp_min(1e-12),
-                        "radial_cos": radial_cos,
-                        "trust_ratio": trust_ratio,
-                        "sq": post_sq,
-                        "init_sq": state["init_sq"],
-                        "pre_sq": pre_sq,
-                        "fallback": fallback,
-                    }))                        
-                        
-            self.last_stats[group_idx] = group_stats
+            # Running interval max as one (P, 2) tensor per group
+            current = torch.stack([relative_step, grad_norm], dim=1)
+            ids = tuple(id(p) for p in params)
+            prev = self._imax.get(gi)
+            if prev is not None and prev[0] == ids:
+                self._imax[gi] = (ids, torch.maximum(prev[1], current))
+            else:
+                if prev is not None:
+                    self._flush(*prev)
+                self._imax[gi] = (ids, current)
+
+            # Needs the pre-update weights. The applied update is -lr * buf,
+            # so a positive value means the step increases ||p||.
+            if collect_stats:
+                pre_sq = [p.double().pow(2).sum() for p in params]
+                dots = torch.stack([torch.dot(b.flatten(), p.flatten())
+                                    for b, p in zip(bufs, params)])
+                radial_cos = -dots / (buf_norm * weight_norm).clamp_min(1e-12)
+
+            ## Actually apply the update
+            torch._foreach_add_(params, bufs, alpha=-lr)
+
+            group_stats = []
+            if collect_stats:
+                post_sq = [p.double().pow(2).sum() for p in params]
+                fallback = (~valid) if valid is not None else torch.zeros_like(weight_norm, dtype=torch.bool)
+                decay_ratio = wd * weight_norm / grad_norm.clamp_min(1e-12)
+                rel_nan = torch.where(weight_norm > 0, relative_step, float("nan"))
+                for k, (p, s) in enumerate(zip(params, states)):
+                    group_stats.append((id(p), {
+                        "weight_norm": weight_norm[k],
+                        "grad_norm": grad_norm[k],
+                        "relative_step": rel_nan[k],
+                        "decay_ratio": decay_ratio[k],
+                        "radial_cos": radial_cos[k],
+                        "trust_ratio": trust_ratio[k],
+                        "sq": post_sq[k],
+                        "init_sq": s["init_sq"],
+                        "pre_sq": pre_sq[k],
+                        "fallback": fallback[k],
+                    }))
+                    
+            self.last_stats[gi] = group_stats
 
             
 class LARS_WSDScheduler:
