@@ -52,14 +52,14 @@ class ResNetBase(nn.Module):
         
         ## Pooling options
         if self.pool == "max":
-            self.global_pool = ME.MinkowskiGlobalMaxPooling()
+            self.global_pool = ME.MinkowskiGlobalMaxPooling(mode=ME.PoolingMode.GLOBAL_MAX_POOLING_KERNEL)
         elif self.pool == "avg":
-            self.global_pool = ME.MinkowskiGlobalAvgPooling()
+            self.global_pool = ME.MinkowskiGlobalAvgPooling(mode=ME.PoolingMode.GLOBAL_AVG_POOLING_KERNEL)
         elif self.pool == "gem":
             self.global_pool = MinkowskiGlobalGeM()
         elif self.pool == "both":
-            self.global_pool_avg = ME.MinkowskiGlobalAvgPooling()
-            self.global_pool_max = ME.MinkowskiGlobalMaxPooling()
+            self.global_pool_avg = ME.MinkowskiGlobalAvgPooling(mode=ME.PoolingMode.GLOBAL_AVG_POOLING_KERNEL)
+            self.global_pool_max = ME.MinkowskiGlobalMaxPooling(mode=ME.PoolingMode.GLOBAL_MAX_POOLING_KERNEL)
         else:
             raise ValueError(f"Unknown pool type: {self.pool}")
 

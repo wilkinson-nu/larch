@@ -20,7 +20,7 @@ class MinkowskiGlobalGeM(nn.Module):
             self.register_buffer("p", p)
 
         self.eps = eps
-        self.avg = ME.MinkowskiGlobalAvgPooling()
+        self.avg = ME.MinkowskiGlobalAvgPooling(mode=ME.PoolingMode.GLOBAL_AVG_POOLING_KERNEL)
 
     def forward(self, x: ME.SparseTensor) -> ME.SparseTensor:
         p = self.p.clamp(min=1.0)
