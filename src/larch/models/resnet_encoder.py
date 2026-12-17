@@ -245,7 +245,7 @@ class ResNetBase(nn.Module):
         return nn.Sequential(*layers)
 
     def pooled_to_dense(self, pooled, batch_size):
-        if pooled.F.shape[0] < batch_size:
+        if pooled.F.shape[0] != int(batch_size):
             raise RuntimeError(f"Batch size mismatch in the encoder {pooled.F.shape[0]} < {batch_size}")
         return pooled.F
     
