@@ -159,8 +159,8 @@ class LARS(torch.optim.Optimizer):
 class LARS_WSDScheduler:
     """Linear warmup -> constant lr_max -> optional decay to lr_min at the end.
 
-    decay_start=None: constant LR after warmup, for as long as training runs.
-    decay_start=S:    LR decays from step S to lr_min at total_steps.
+    decay_start_step=None or == total_steps: constant LR after warmup.
+    decay_start_step=S < total_steps:        LR decays from step S to lr_min at total_steps.
 
     Only stable-phase checkpoints can be resumed. Branch a cooldown by
     resuming a stable checkpoint with decay_start set to its step count.
@@ -175,31 +175,34 @@ class LARS_WSDScheduler:
     def __init__(
             self, optimizer,
             warmup_steps,
+            total_steps,
             lr_max,
             lr_min=0.0,
-            decay_start=None,
+            decay_start_step=None,
             shape="linear",
-            total_steps=None
     ):
         if shape not in self.SHAPES:
             raise ValueError(f"unknown decay shape {shape!r}; expected one of {self.SHAPES}")
         if not 0 <= warmup_steps <= total_steps:
             raise ValueError(f"need 0 <= warmup_steps ({warmup_steps}) <= total_steps ({total_steps})")
-        if decay_start is not None and not warmup_steps <= decay_start < total_steps:
-            raise ValueError(f"need warmup_steps ({warmup_steps}) <= decay_start "
-                             f"({decay_start}) < total_steps ({total_steps})")
+        if decay_start_step is not None and decay_start_step > total_steps:
+            raise ValueError(f"decay_start_step ({decay_start_step}) > total_steps ({total_steps})")
 
         self.optimizer = optimizer
         self.lr_max = lr_max
         self.lr_min = lr_min
         self.warmup_steps = warmup_steps
         self.total_steps = total_steps
-        self.decay_start = decay_start
+        self.decay_start_step = decay_start_step
         self.shape = shape
         self.step_count = 0
+
+        ## Decide whether to apply decay logic in one place
+        self.has_decay = decay_start_step is not None and decay_start_step < total_steps
+
+        ## Initialise the LR
         self._set_lr(self._lr_at(0))
-
-
+        
     def _lr_at(self, step):
 
         ## Warmup
@@ -207,11 +210,11 @@ class LARS_WSDScheduler:
             return self.lr_max * (step + 1) / self.warmup_steps
 
         ## Stable
-        if self.decay_start is None or step < self.decay_start:
+        if not self.has_decay or step <= self.decay_start_step:
             return self.lr_max
 
         ## Decay
-        t = min(1.0, (step - self.decay_start)/ (self.total_steps - self.decay_start))
+        t = min(1.0, (step - self.decay_start_step)/ (self.total_steps - self.decay_start_step))
         if self.shape == "cosine":
             f = 0.5 * (1.0 + cos(pi * t))
         elif self.shape == "linear":
@@ -243,18 +246,18 @@ class LARS_WSDScheduler:
             "step_count": self.step_count,
             "warmup_steps": self.warmup_steps,
             "lr_max": self.lr_max,
-            "decay_start": self.decay_start,
+            "decay_start_step": self.decay_start_step,
         }
 
     def load_state_dict(self, sd):
         step = sd["step_count"]
-        if sd["decay_start"] is not None and step > sd["decay_start"]:
+        if sd["decay_start_step"] is not None and step > sd["decay_start_step"]:
             raise ValueError(f"Cannot resume a checkpoint mid-decay")
         if sd["warmup_steps"] != self.warmup_steps:
             raise ValueError(f"Inconsistent warmup steps with checkpoint ({sd['warmup_steps']})")
         if not isclose(sd["lr_max"], self.lr_max, rel_tol=1e-6):
             raise ValueError(f"Inconsistent lr_max with checkpoint ({sd['lr_max']:.6g})")
-        if self.decay_start is not None and step > self.decay_start:
+        if self.decay_start_step is not None and step > self.decay_start_step:
             raise ValueError(f"Mismatch between decay start ({self.decay_start}) and checkpoint step decay_start ({step})")
         if step >= self.total_steps:
             raise ValueError(f"Checkpoint step ({step}) >= total_steps ({self.total_steps})")
