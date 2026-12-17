@@ -67,6 +67,9 @@ def run_training(rank, local_rank, world_size, args):
         torch.cuda.set_sync_debug_mode("warn")
 
     torch.autograd.set_detect_anomaly(False)
+
+    ## Speed
+    torch.backends.cuda.matmul.allow_tf32 = True
     
     ## For timing
     tstart = time.time()
@@ -560,9 +563,11 @@ def run_training(rank, local_rank, world_size, args):
                     )
 
             ## Logs all of the kNN and linear probe results
-            log_knn_results(writer, metrics, knn_results, epoch)
-            log_linear_results(writer, metrics, linear_results, epoch)
-            log_regression_results(writer, metrics, regression_results, epoch)
+            if run_knn:
+                log_knn_results(writer, metrics, knn_results, epoch)
+            if run_linear:
+                log_linear_results(writer, metrics, linear_results, epoch)
+                log_regression_results(writer, metrics, regression_results, epoch)
             
             if scheduler: 
                 log_scalar(writer, metrics, 'train/lr', scheduler.get_last_lr()[0], epoch)
