@@ -185,8 +185,8 @@ class LARS_WSDScheduler:
             raise ValueError(f"unknown decay shape {shape!r}; expected one of {self.SHAPES}")
         if not 0 <= warmup_steps <= total_steps:
             raise ValueError(f"need 0 <= warmup_steps ({warmup_steps}) <= total_steps ({total_steps})")
-        if decay_start_step is not None and decay_start_step > total_steps:
-            raise ValueError(f"decay_start_step ({decay_start_step}) > total_steps ({total_steps})")
+        if decay_start_step is not None and not warmup_steps <= decay_start_step:
+            raise ValueError(f"need warmup_steps ({warmup_steps}) <= decay_start_step ({decay_start_step})")
 
         self.optimizer = optimizer
         self.lr_max = lr_max
