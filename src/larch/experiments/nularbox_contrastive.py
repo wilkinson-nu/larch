@@ -70,6 +70,9 @@ def run_training(rank, local_rank, world_size, args):
 
     ## Speed
     torch.backends.cuda.matmul.allow_tf32 = True
+
+    ## TEST
+    ME.set_gpu_allocator(ME.GPUMemoryAllocatorType.PYTORCH)
     
     ## For timing
     tstart = time.time()
@@ -269,22 +272,22 @@ def run_training(rank, local_rank, world_size, args):
         # Ensure shuffling with the sampler each epoch
         train_loader.sampler.set_epoch(epoch)
         
-        tot_loss_tensor = torch.tensor(0.0, device=device)  
-        losses_tensor = {name: torch.tensor(0.0, device=device) for name in heads.keys()}       
-        entropy_tensor = torch.tensor(0.0, device=device)
+        tot_loss_tensor = torch.zeros((), device=device)  
+        losses_tensor = {name: torch.zeros((), device=device) for name in heads.keys()}       
+        entropy_tensor = torch.zeros((), device=device)
         
         ## This is only used by VICReg for now
         proj_part_sums = None
         proj_part_names = None
         
         ## For monitoring
-        total_acc_tensor = torch.tensor(0.0, device=device)
-        total_enc_align_tensor = torch.tensor(0.0, device=device)
-        total_enc_unif_tensor = torch.tensor(0.0, device=device)
-        total_proj_align_tensor = torch.tensor(0.0, device=device)
-        total_proj_unif_tensor = torch.tensor(0.0, device=device)
-        total_clust_align_tensor = torch.tensor(0.0, device=device)
-        total_clust_unif_tensor = torch.tensor(0.0, device=device)
+        total_acc_tensor = torch.zeros((), device=device)
+        total_enc_align_tensor = torch.zeros((), device=device)
+        total_enc_unif_tensor = torch.zeros((), device=device)
+        total_proj_align_tensor = torch.zeros((), device=device)
+        total_proj_unif_tensor = torch.zeros((), device=device)
+        total_clust_align_tensor = torch.zeros((), device=device)
+        total_clust_unif_tensor = torch.zeros((), device=device)
 
         ## Add more monitoring tools
         nbuffer = 20
@@ -306,6 +309,11 @@ def run_training(rank, local_rank, world_size, args):
             ## Send to the device, then make the sparse tensors
             cat_bcoords = cat_bcoords.to(device, non_blocking=True)
             cat_bfeats  = cat_bfeats .to(device, non_blocking=True)
+
+            ## For the stratification key
+            nhits       = batch_labels["nhits"].to(device, non_blocking=True)
+
+            ## Make the ME tensors on the GPu
             cat_batch   = ME.SparseTensor(cat_bfeats, cat_bcoords, device=device)
 
             ## Now do the forward passes
@@ -340,7 +348,7 @@ def run_training(rank, local_rank, world_size, args):
 
             ## Deal with the projection loss
             proj_batch = heads["proj"](encoded_batch)
-            strat_key = torch.log10(batch_labels["nhits"].clamp_min(1e-6))
+            strat_key = torch.log10(nhits.clamp_min(1e-6))
             proj_loss, proj_loss_parts = loss_fns["proj"](proj_batch, strat_key)
 
             tot_loss = proj_loss
