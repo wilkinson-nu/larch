@@ -333,8 +333,8 @@ def run_training(rank, local_rank, world_size, args):
                     
                     if rank == 0:
                         q = torch.quantile(allhn, torch.tensor([0, 0.01, 0.1, 0.5, 0.9, 0.99, 1.0], device=allhn.device))
-                        for name, v in zip(['min', 'p1', 'p10', 'p50', 'p90', 'p99', 'max'], q.cpu()):
-                            log_scalar(writer, metrics, f'hnorm/{name}', v.item(), global_iter)
+                        for name, v in zip(['min', 'p1', 'p10', 'p50', 'p90', 'p99', 'max'], q.tolist()):
+                            log_scalar(writer, metrics, f'hnorm/{name}', v, global_iter)
 
                         mean_sq = allhn.pow(2).mean()
                         mu_sq = mu.pow(2).sum()
@@ -342,7 +342,7 @@ def run_training(rank, local_rank, world_size, args):
                         log_scalar(writer, metrics, f'hnorm/common_frac', (mu_sq / mean_sq).item(), global_iter)
                         # RMS size of the event-specific part: mean ||h||^2 = ||mu||^2 + mean ||h - mu||^2
                         log_scalar(writer, metrics, f'hnorm/resid_rms', (mean_sq - mu_sq).clamp_min(0).sqrt().item(), global_iter)
-            
+                        
             ## L2 norm the encoder
             if norm_encoder: encoded_batch = torch.nn.functional.normalize(encoded_batch, p=2, dim=1)
 
@@ -367,7 +367,7 @@ def run_training(rank, local_rank, world_size, args):
 
             ## Log additional loss info
             if extra_logging:
-                extra_logging_loss_vals.append(proj_step_vals)
+                extra_logging_loss_vals.append(proj_step_vals.detach())
                 
                 if global_iter % extra_log_rate == 0:
                     loss_vals = torch.stack(extra_logging_loss_vals)
