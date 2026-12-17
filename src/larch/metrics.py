@@ -32,6 +32,15 @@ def argmax_consistency(c_cat):
     same = (argmax_i == argmax_j).float()
     return same.mean()
 
+@torch.no_grad()
+def _top_eig(C, v=None, iters=30):
+    """Largest eigenvalue of symmetric PSD C by power iteration (warm-startable)."""
+    if v is None:
+        v = torch.randn(C.shape[0], 1, dtype=C.dtype, device=C.device)
+    for _ in range(iters):
+        v = C @ v
+        v = v / v.norm()
+    return (v.T @ C @ v).squeeze(), v
 
 @torch.no_grad()
 def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
@@ -62,6 +71,9 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
     ## For gathering
     world = dist.get_world_size()
 
+    v_top = None
+    ninf = float("-inf")
+    
     def _centered_scatter(x):
         xc = x - x.mean(0)
         return xc.T @ xc
@@ -69,7 +81,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
     ## loop over buffer
     for emb_cat_cpu in buffer:
 
-        z_cat = emb_cat_cpu.to(device)        
+        z_cat = emb_cat_cpu.to(device, non_blocking=True)        
         B = z_cat.shape[0]//2
 
         ## Optionally normalize
@@ -85,12 +97,14 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
 
         ## Within-group covariance: each view centered separately
         zi, zj = z_i_all.double(), z_j_all.double()
-        smat += _centered_scatter(zi) + _centered_scatter(zj)
+        si = _centered_scatter(zi)
+        sj = _centered_scatter(zj)
+        smat += si + sj
         dof += 2 * (N - 1)
 
-        ## Per-batch top eigenvalue of view 1, defined exactly as in the loss
-        xzi = zi - zi.mean(dim=0)
-        top1_per_batch.append(torch.linalg.eigvalsh(xzi @ xzi.T / (N - 1))[-1])
+        # Same value as eigvalsh(Xc Xc^T/(N-1))[-1], computed on the D×D form
+        lam, v_top = _top_eig(si / (N - 1), v_top)
+        top1_per_batch.append(lam)
 
         ## View average and difference, centered per batch
         m = 0.5 * (zi + zj)
@@ -107,18 +121,25 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         #######################
 
         if sim_stats:
-            z_all = torch.cat([z_i_all, z_j_all], dim=0)
-            sim = z_all @ z_all.t()
-            idx = torch.arange(2*N, device=device)
-            pos_idx = (idx + N) % (2*N)
-            pos_buffer .append(sim[idx, pos_idx].clone())
-            
-            ## Now modify sim for calculating hard negatives
-            sim.fill_diagonal_(-float("inf"))
-            sim[idx, pos_idx] = -float("inf")
-            neg_buffer .append(sim.max(dim=1).values)
-            finite = sim[sim > -float("inf")]
-            negmean_buffer.append(finite.mean())
+                        # Positives: row-wise dot products (identical for both directions)
+            pos = (zi * zj).sum(1)
+            pos_buffer.append(pos.float().repeat(2))
+
+            # Mean negative, analytically: all pairs minus self minus positives
+            z_all64 = torch.cat([zi, zj])
+            s = z_all64.sum(0)
+            total = s @ s
+            self_sum = z_all64.pow(2).sum()
+            n_neg = 2 * N * (2 * N - 2)
+            negmean_buffer.append(((total - self_sum - 2 * pos.sum()) / n_neg).float())
+
+            # Hard negatives: mask through diagonal views, no index tensors, no sync
+            z_all = torch.cat([z_i_all, z_j_all])
+            sim = z_all @ z_all.T
+            sim.diagonal().fill_(ninf)
+            sim[:N, N:].diagonal().fill_(ninf)
+            sim[N:, :N].diagonal().fill_(ninf)
+            neg_buffer.append(sim.amax(dim=1))
             del sim
         
     #######################
@@ -145,7 +166,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
     # Motion of the mean     #
     ##########################
 
-    nan = float("nan")
+    nan = torch.tensor(float("nan"), dtype=torch.float64, device=device)
     mu = torch.stack(batch_means)                   # (n_batches, dim)
     mean_norm = mu.norm(dim=1).mean().item()
     mean_step, mean_cos = nan, nan
