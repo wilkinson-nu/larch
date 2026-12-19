@@ -20,7 +20,7 @@ from larch.losses.clustering import ClusteringLossMerged, ClusteringLossMergedMu
 from larch.models.resnet_encoder import get_encoder
 from larch.models.projection_head import get_projhead
 from larch.models.clustering_head import get_clusthead
-from larch.metrics import argmax_consistency, uniformity, alignment, simclr_geometry_metrics
+from larch.metrics import argmax_consistency, uniformity, alignment, geometry_metrics
 from larch.training.logging import log_scalar, log_weight_norms, log_lars_diagnostics, log_head_weights
 from larch.optim.scheduling import get_opt_and_sched
 
@@ -482,11 +482,11 @@ def run_training(rank, local_rank, world_size, args):
                               (proj_part_sums / (nbatches * world_size)).tolist()))
         
         ## Other geometry calculations
-        enc_geom = simclr_geometry_metrics(buffer_enc, device, normalize=True)
-        proj_geom = simclr_geometry_metrics(buffer_proj, device, normalize=True)
+        enc_geom = geometry_metrics(buffer_enc, device, normalize=True)
+        proj_geom = geometry_metrics(buffer_proj, device, normalize=True)
 
-        enc_geom_nonorm = simclr_geometry_metrics(buffer_enc, device, normalize=False)
-        proj_geom_nonorm = simclr_geometry_metrics(buffer_proj, device, normalize=False)
+        enc_geom_nonorm = geometry_metrics(buffer_enc, device, normalize=False)
+        proj_geom_nonorm = geometry_metrics(buffer_proj, device, normalize=False)
         
         ## kNN and linear probe monitoring
         is_last_epoch = (epoch == nepoch - 1)

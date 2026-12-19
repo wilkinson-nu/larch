@@ -14,7 +14,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 ## Includes from my libraries for this project
 from larch.models.resnet_encoder import get_encoder
-from larch.metrics import uniformity, alignment, basic_geometry_metrics
+from larch.metrics import uniformity, alignment, geometry_metrics
 from larch.training.logging import log_scalar, log_grad_norm, log_grad_rms, log_grad_over_wgt, log_weight_norm
 from larch.optim.scheduling import get_opt_and_sched
 
@@ -341,7 +341,7 @@ def run_training(rank, local_rank, world_size, args):
 
         ## Other geometry calculations
         with torch.no_grad():
-            enc_geom = basic_geometry_metrics(buffer_enc, device, norm_encoder)
+            enc_geom = geometry_metrics(buffer_enc, device, norm_encoder)
 
         ## kNN and linear probe monitoring
         is_last_epoch = (epoch == nepoch - 1)

@@ -43,7 +43,7 @@ def _top_eig(C, v=None, iters=30):
     return (v.T @ C @ v).squeeze(), v
 
 @torch.no_grad()
-def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
+def geometry_metrics(buffer, device, normalize=True):
 
     '''
     Each element in buffer is the concatenation of the two views from one training step (consecutive steps).
@@ -120,8 +120,9 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         ### Geometry metrics ##
         #######################
 
-        if sim_stats:
-                        # Positives: row-wise dot products (identical for both directions)
+        ## These are cosine metrics, so require normalization
+        if normalize:
+            # Positives: row-wise dot products (identical for both directions)
             pos = (zi * zj).sum(1)
             pos_buffer.append(pos.float().repeat(2))
 
@@ -196,7 +197,7 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         },
     }
 
-    if sim_stats:
+    if normalize:
         ## Calculate the SimCLR geometry values
         all_pos = torch.cat(pos_buffer, dim=0)
         all_neg = torch.cat(neg_buffer, dim=0)
@@ -213,8 +214,3 @@ def geometry_metrics(buffer, device, normalize=True, sim_stats=True):
         
     return out
 
-def simclr_geometry_metrics(buffer, device, normalize=True):
-    return geometry_metrics(buffer, device, normalize, sim_stats=True)
-
-def basic_geometry_metrics(buffer, device, normalize=True):
-    return geometry_metrics(buffer, device, normalize, sim_stats=False)
