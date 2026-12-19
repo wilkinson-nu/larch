@@ -519,7 +519,7 @@ def run_training(rank, local_rank, world_size, args):
                                                                MONITOR_REGRESSION,
                                                                occ_basis=MONITOR_OCC_BASIS,
                                                                seed=args.seed)
-            dist.barrier()
+            dist.barrier(device.index)
             print0(f"Monitoring time taken: {time.time() - pstart:.2f}")
 
         ## Reporting, but only for rank 0
@@ -643,7 +643,7 @@ def run_training(rank, local_rank, world_size, args):
 
     ## Clear things up
     torch.cuda.synchronize()
-    dist.barrier()
+    dist.barrier(device.index)
     dist.destroy_process_group()
 
 
