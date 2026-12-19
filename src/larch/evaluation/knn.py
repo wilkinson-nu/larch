@@ -81,55 +81,6 @@ def knn_votes_from_neighbors(indices,
     return one_hot.sum(dim=1).float()
 
 
-def evaluate_knn(bank_features,
-                 bank_labels,
-                 query_features,
-                 query_labels,
-                 *,
-                 classifier_config,
-                 device,
-                 k,
-                 metric="euclidean",
-                 pca_dims=None,
-                 chunk=2048):
-
-    ## If pca_dims == 0, this just returns
-    bank_features, query_features = pca_project(
-        bank_features,
-        query_features,
-        pca_dims,
-    )
-
-    indices = knn_neighbors(
-        query_features,
-        bank_features,
-        k=k,
-        chunk=chunk,
-        metric=metric,
-    )
-
-    votes = {
-        name: knn_votes_from_neighbors(
-            indices,
-            bank_labels[name],
-            cfg["n_classes"],
-        )
-        for name, cfg in classifier_config.items()
-    }
-
-    metrics = ClassificationMetrics(
-        classifier_config,
-        device=device,
-    )
-    metrics.update(
-        votes,
-        query_labels,
-        outputs_are_logits=False,
-    )
-
-    return metrics.compute()
-
-
 def run_knn_probes(bank,
                    query,
                    device,
@@ -141,21 +92,30 @@ def run_knn_probes(bank,
                    knn_metrics=KNN_METRICS):
 
     print0("Running kNN probes")
+    bf, qf = pca_project(bank["feats"], query["feats"], knn_pca)
+    
     knn_results = {}
     for metric in knn_metrics:
+        b, q = bf, qf
+        if metric == "euclidean":
+            m = b.mean(0, keepdim=True)
+            b, q = b - m, q - m
+        indices = knn_neighbors(q, b, k=knn_k, metric=metric)
+        
         knn_results[metric] = {}
         for group in label_groups:
-            knn_results[metric][group] = evaluate_knn(
-                bank["feats"], bank["labels"][group],
-                query["feats"], query["labels"][group],
-                classifier_config=targets,
-                device=device,
-                k=knn_k,
-                metric=metric,
-                pca_dims=knn_pca,
-            )
-
+            votes = {
+                name: knn_votes_from_neighbors(
+                    indices,
+                    bank["labels"][group][name],
+                    cfg["n_classes"]
+                )
+                for name, cfg in targets.items()}
+            m = ClassificationMetrics(targets, device=device)
+            m.update(votes, query["labels"][group], outputs_are_logits=False)
+            knn_results[metric][group] = m.compute()
     return knn_results
+
 
 def log_knn_results(writer, metrics, knn_results, iteration):
     if not knn_results: return
