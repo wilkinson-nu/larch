@@ -294,7 +294,7 @@ def run_training(rank, local_rank, world_size, args):
         total_clust_unif_tensor = torch.zeros((), device=device)
 
         ## Add more monitoring tools
-        nbuffer = 20
+        nbuffer = 10
         buffer_enc = []
         buffer_proj = []
         
