@@ -362,10 +362,10 @@ def run_training(rank, local_rank, world_size, args):
             losses_tensor["proj"] += proj_loss.detach()
 
             ## Keep track of the loss components
-            proj_part_sums += proj_parts.double()
+            proj_part_sums += proj_loss_parts.double()
             
             ## Keep track of additional loss info every step for averaging
-            if extra_logging: extra_logging_loss_vals.append(proj_parts.double())
+            if extra_logging: extra_logging_loss_vals.append(proj_loss_parts.double())
 
             ## Only use that information on logging steps
             if log_step:
@@ -385,8 +385,8 @@ def run_training(rank, local_rank, world_size, args):
                         writer.add_scalar(f"loss_iter/{name}/p90",  q[1, i].item(), global_iter)
 
                     # Snapshot diagnostics: one transfer for all of them
-                    keys = list(proj_diag)
-                    vals = torch.stack([proj_diag[k].float() for k in keys]).tolist()
+                    keys = list(proj_logs)
+                    vals = torch.stack([proj_logs[k].float() for k in keys]).tolist()
                     for k, v in zip(keys, vals):
                         log_scalar(writer, metrics, f"loss_diag/{k}", v, global_iter)
                 extra_logging_loss_vals = []
@@ -733,7 +733,7 @@ def build_parser():
     parser.add_argument('--vicreg_cov_coeff', type=float)
     parser.add_argument('--vicreg_strat_lambda', type=float)    
     parser.add_argument('--vicreg_strat_nchunks', type=int)
-    parser.add_argument('--vicreg_use_cov', type=int, choices[0,1])
+    parser.add_argument('--vicreg_use_cov', type=int, choices=[0,1])
     
     ## kNN and linear probe monitoring options
     parser.add_argument('--monitor_nbank', type=int)
