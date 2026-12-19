@@ -76,6 +76,7 @@ vicreg_std_coeff: 25.0
 vicreg_cov_coeff: 1.0
 vicreg_strat_lambda: 0.0
 vicreg_strat_nchunks: -1
+vicreg_use_cov: 0
 
 ## ---- kNN and linear probe monitoring ----
 monitor_nbank: 100000

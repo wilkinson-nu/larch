@@ -118,16 +118,20 @@ def run_training(rank, local_rank, world_size, args):
         print0(f"      cov_coeff = {args.vicreg_cov_coeff}")
         print0(f"   strat_lambda = {args.vicreg_strat_lambda}")
         print0(f"  strat_nchunks = {args.vicreg_strat_nchunks}")
+        print0(f"        use_cov = {args.vicreg_use_cov}")
 
         ## Get the number of chunks, default to a sensible baseline
         strat_nchunks = args.vicreg_strat_nchunks
         if strat_nchunks < 0: strat_nchunks = world_size*2 
         
-        loss_fns["proj"] = VICRegLossModDistributed(args.vicreg_sim_coeff,
-                                                    args.vicreg_std_coeff,
-                                                    args.vicreg_cov_coeff,
-                                                    strat_lambda=args.vicreg_strat_lambda,
-                                                    strat_chunks=strat_nchunks)
+        loss_fns["proj"] = VICRegLossModDistributed(
+            args.vicreg_sim_coeff,
+            args.vicreg_std_coeff,
+            args.vicreg_cov_coeff,
+            strat_lambda=args.vicreg_strat_lambda,
+            strat_chunks=strat_nchunks,
+            use_cov=bool(args.vicreg_use_cov),
+        )
     else:
         raise ValueError(f"Unknown projection head loss: {args.proj_loss}")
 
@@ -276,9 +280,9 @@ def run_training(rank, local_rank, world_size, args):
         losses_tensor = {name: torch.zeros((), device=device) for name in heads.keys()}       
         entropy_tensor = torch.zeros((), device=device)
         
-        ## This is only used by VICReg for now
-        proj_part_sums = None
-        proj_part_names = None
+        ## This is only used by VICReg for now, but should fix the interface for any other losses
+        proj_part_names = loss_fns["proj"].part_names
+        proj_part_sums = torch.zeros(len(proj_part_names), dtype=torch.float64, device=device)
         
         ## For monitoring
         total_acc_tensor = torch.zeros((), device=device)
@@ -303,6 +307,9 @@ def run_training(rank, local_rank, world_size, args):
         first_batch_latency = None
         for cat_bcoords, cat_bfeats, this_batch_size, batch_labels in train_loader:
 
+            ## Should extra logging happen for this step?
+            log_step = extra_logging and global_iter % extra_log_rate == 0 and global_iter > 0
+            
             if first_batch_latency is None:
                 first_batch_latency = time.time() - t0
 
@@ -319,7 +326,7 @@ def run_training(rank, local_rank, world_size, args):
             ## Now do the forward passes
             encoded_batch = encoder(cat_batch, this_batch_size)
             
-            if extra_logging and global_iter % extra_log_rate == 0:
+            if log_step:
                 with torch.no_grad():
                     h = encoded_batch.detach().float()
                     hn = h.norm(dim=1)
@@ -349,42 +356,40 @@ def run_training(rank, local_rank, world_size, args):
             ## Deal with the projection loss
             proj_batch = heads["proj"](encoded_batch)
             strat_key = torch.log10(nhits.clamp_min(1e-6))
-            proj_loss, proj_loss_parts = loss_fns["proj"](proj_batch, strat_key)
+            proj_loss, proj_loss_parts, proj_logs = loss_fns["proj"](proj_batch, strat_key, diagnostics=log_step)
 
             tot_loss = proj_loss
             losses_tensor["proj"] += proj_loss.detach()
+
+            ## Keep track of the loss components
+            proj_part_sums += proj_parts.double()
             
-            ## This is for VICReg for now
-            if proj_part_names is None:
-                proj_part_names = tuple(sorted(proj_loss_parts))
-                
-            proj_step_vals = torch.stack([
-                proj_loss_parts[name].detach().double()
-                for name in proj_part_names
-            ])            
-            proj_part_sums = proj_step_vals.clone() if proj_part_sums is None else proj_part_sums + proj_step_vals
+            ## Keep track of additional loss info every step for averaging
+            if extra_logging: extra_logging_loss_vals.append(proj_parts.double())
 
-
-            ## Log additional loss info
-            if extra_logging:
-                extra_logging_loss_vals.append(proj_step_vals.detach())
+            ## Only use that information on logging steps
+            if log_step:
+                loss_vals = torch.stack(extra_logging_loss_vals)
+                gathered = [torch.empty_like(loss_vals) for _ in range(world_size)]
+                dist.all_gather(gathered, loss_vals)
+                loss_vals = torch.cat(gathered)
                 
-                if global_iter % extra_log_rate == 0:
-                    loss_vals = torch.stack(extra_logging_loss_vals)
-                    gathered = [torch.empty_like(loss_vals) for _ in range(world_size)]
-                    dist.all_gather(gathered, loss_vals)
-                    loss_vals = torch.cat(gathered)
-                    
-                    if rank == 0:
-                        mean = loss_vals.mean(0)
-                        mx = loss_vals.max(0).values
-                        q = torch.quantile(loss_vals, torch.tensor([0.5, 0.9], device=loss_vals.device, dtype=loss_vals.dtype), dim=0)
-                        for i, name in enumerate(proj_part_names):
-                            writer.add_scalar(f"loss_iter/{name}/mean", mean[i].item(), global_iter)
-                            writer.add_scalar(f"loss_iter/{name}/max",  mx[i].item(),   global_iter)
-                            writer.add_scalar(f"loss_iter/{name}/p50",  q[0, i].item(), global_iter)
-                            writer.add_scalar(f"loss_iter/{name}/p90",  q[1, i].item(), global_iter)
-                    extra_logging_loss_vals = []
+                if rank == 0:
+                    mean = loss_vals.mean(0)
+                    mx = loss_vals.max(0).values
+                    q = torch.quantile(loss_vals, torch.tensor([0.5, 0.9], device=loss_vals.device, dtype=loss_vals.dtype), dim=0)
+                    for i, name in enumerate(proj_part_names):
+                        writer.add_scalar(f"loss_iter/{name}/mean", mean[i].item(), global_iter)
+                        writer.add_scalar(f"loss_iter/{name}/max",  mx[i].item(),   global_iter)
+                        writer.add_scalar(f"loss_iter/{name}/p50",  q[0, i].item(), global_iter)
+                        writer.add_scalar(f"loss_iter/{name}/p90",  q[1, i].item(), global_iter)
+
+                    # Snapshot diagnostics: one transfer for all of them
+                    keys = list(proj_diag)
+                    vals = torch.stack([proj_diag[k].float() for k in keys]).tolist()
+                    for k, v in zip(keys, vals):
+                        log_scalar(writer, metrics, f"loss_diag/{k}", v, global_iter)
+                extra_logging_loss_vals = []
             
             
             ## Add to metrics
@@ -417,19 +422,11 @@ def run_training(rank, local_rank, world_size, args):
             tot_loss .backward()
 
             ## Decide whether to collect LARS stats
-            collect_lars_stats = (
-                extra_logging
-                and global_iter % extra_log_rate == 0
-                and rank == 0
-            )
-            optimizer.collect_stats = collect_lars_stats
+            optimizer.collect_stats = log_step and rank == 0
 
             ## Update optimizer and scheduler
             optimizer.step()
-            if extra_logging and \
-               global_iter > 0 and \
-               global_iter % extra_log_rate == 0 and \
-               rank == 0:
+            if log_step and rank == 0:
                 modules = {"encoder": unwrap(encoder), "proj": unwrap(heads["proj"])}
                 if "clust" in heads: modules["clust"] = unwrap(heads["clust"])
 
@@ -479,14 +476,10 @@ def run_training(rank, local_rank, world_size, args):
         av_clust_unif = total_clust_unif_tensor.item() / (nbatches * world_size)
         av_clust_align = total_clust_align_tensor.item() / (nbatches * world_size)
 
-        ## Deal with VICReg components
-        if proj_part_sums is not None:
-            dist.all_reduce(proj_part_sums, op=dist.ReduceOp.SUM)
-        
-            av_proj_loss_parts = {
-                name: proj_part_sums[i].item() /  (nbatches * world_size)
-                for i, name in enumerate(proj_part_names)
-            }
+        ## Deal with VICReg loss components
+        dist.all_reduce(proj_part_sums, op=dist.ReduceOp.SUM)
+        av_proj_loss_parts = dict(zip(proj_part_names,
+                              (proj_part_sums / (nbatches * world_size)).tolist()))
         
         ## Other geometry calculations
         enc_geom = simclr_geometry_metrics(buffer_enc, device, normalize=True)
@@ -740,6 +733,7 @@ def build_parser():
     parser.add_argument('--vicreg_cov_coeff', type=float)
     parser.add_argument('--vicreg_strat_lambda', type=float)    
     parser.add_argument('--vicreg_strat_nchunks', type=int)
+    parser.add_argument('--vicreg_use_cov', type=int, choices[0,1])
     
     ## kNN and linear probe monitoring options
     parser.add_argument('--monitor_nbank', type=int)
