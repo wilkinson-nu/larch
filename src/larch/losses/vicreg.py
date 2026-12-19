@@ -85,7 +85,7 @@ class VICRegLossModDistributed(nn.Module):
         self.use_cov = use_cov
 
         ## This defines the return value for the loss parts
-        part_names = ("inv", "var", "decorr")
+        self.part_names = ("inv", "var", "decorr")
         
     @staticmethod
     def off_diagonal(x):
@@ -114,7 +114,7 @@ class VICRegLossModDistributed(nn.Module):
         return cov_pen, corr_pen
 
     @staticmethod
-    def _gather_no_grad(self, x):
+    def _gather_no_grad(x):
         if not (dist.is_available() and dist.is_initialized()): return x
         out = [torch.empty_like(x) for _ in range(dist.get_world_size())]
         dist.all_gather(out, x.contiguous())
@@ -131,7 +131,8 @@ class VICRegLossModDistributed(nn.Module):
     ## This now requires a key to be given for stratifying the number of events into sub-batches
     def forward(self, emb_cat, strat_key, diagnostics=False):
         assert emb_cat.shape[0] % 2 == 0
-
+        grad_enabled = torch.is_grad_enabled()
+        
         batch_size = emb_cat.shape[0] // 2
         z1 = emb_cat[:batch_size]
         z2 = emb_cat[batch_size:]
@@ -143,6 +144,8 @@ class VICRegLossModDistributed(nn.Module):
         z1_all = torch.cat(GatherLayer.apply(z1), dim=0)
         z2_all = torch.cat(GatherLayer.apply(z2), dim=0)
 
+        var_global = self._std_hinge(z1_all) + self._std_hinge(z2_all)
+        
         ## Sort out the covariance/correlation
         cov1, corr1 = self._decorrelation_penalties(z1_all, grad_enabled)
         cov2, corr2 = self._decorrelation_penalties(z2_all, grad_enabled)
@@ -164,7 +167,7 @@ class VICRegLossModDistributed(nn.Module):
         terms = {
             "inv": self.sim_coeff * inv_loss,
             "var": self.std_coeff * var_loss,
-            "decorr": self.cov_coeff * decorr,
+            "decorr": self.cov_coeff * decorr_loss,
         }
         loss = terms["inv"] + terms["var"] + terms["decorr"]
 
@@ -181,7 +184,7 @@ class VICRegLossModDistributed(nn.Module):
         }
 
         ## Gate the gradient diagnostics as they're expensive
-        if diagnostics:
+        if diagnostics and grad_enabled:
             sqs = []
             for t in terms.values():
                 g, = torch.autograd.grad(t, emb_cat, retain_graph=True, allow_unused=True)
