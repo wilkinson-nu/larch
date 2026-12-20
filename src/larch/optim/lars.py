@@ -130,8 +130,11 @@ class LARS(torch.optim.Optimizer):
                 weight_norm > 0, lr * buf_norm / weight_norm.clamp_min(1e-12),
                 torch.zeros_like(buf_norm))
 
+            surprise = (torch.stack([(g.abs() / d).amax() for g, d in zip(grads, denom)])
+                        if use_adam else torch.zeros_like(grad_norm))
+            
             # Running interval max as one (P, 2) tensor per group
-            current = torch.stack([relative_step, grad_norm], dim=1)
+            current = torch.stack([relative_step, grad_norm, surprise], dim=1)
             ids = tuple(id(p) for p in params)
             prev = self._imax.get(gi)
             if prev is not None and prev[0] == ids:
@@ -149,6 +152,23 @@ class LARS(torch.optim.Optimizer):
                                     for b, p in zip(bufs, params)])
                 radial_cos = -dots / (buf_norm * weight_norm).clamp_min(1e-12)
 
+                if use_adam:
+                    # adam_surprise_max: max over elements of |g| / (sqrt(v_hat) + eps).
+                    #   The current gradient relative to its running RMS (Adam's second moment).
+                    #   ~1    -> gradient is in line with its recent history (stationary)
+                    #   >> 1  -> spike after a quiet stretch: v_hat has decayed, so Adam's step
+                    #            will be oversized until v catches up (check adam_step_max -> ~3)
+                    #   Capped at ~1/sqrt(1 - b2) (~31.6 for b2 = 0.999), because v_hat already
+                    #   includes the current gradient. Values near the cap mean "maximally stale".
+                    #   Persistent large values: raise b2 or eps. Logged as an interval max,
+                    #   since spikes last only a few steps.
+                    adam_extra = torch.stack([
+                        torch.stack([b.abs().amax(),
+                                     b.pow(2).mean().sqrt(),
+                                     (g.abs() / d).amax()])
+                        for g, d, b in zip(grads, denom, bufs)
+                    ])
+
             ## Actually apply the update
             torch._foreach_add_(params, bufs, alpha=-lr)
 
@@ -159,7 +179,8 @@ class LARS(torch.optim.Optimizer):
                 decay_ratio = wd * weight_norm / grad_norm.clamp_min(1e-12)
                 rel_nan = torch.where(weight_norm > 0, relative_step, float("nan"))
                 for k, (p, s) in enumerate(zip(params, states)):
-                    group_stats.append((id(p), {
+
+                    pstats = {
                         "weight_norm": weight_norm[k],
                         "grad_norm": grad_norm[k],
                         "relative_step": rel_nan[k],
@@ -170,7 +191,16 @@ class LARS(torch.optim.Optimizer):
                         "init_sq": s["init_sq"],
                         "pre_sq": pre_sq[k],
                         "fallback": fallback[k],
-                    }))
+                    }
+
+                    if use_adam:
+                        pstats["adam_step_max"] = adam_extra[k, 0]
+                        pstats["adam_step_rms"] = adam_extra[k, 1]
+                        pstats["adam_surprise_max"] = adam_extra[k, 2]
+                        pstats["abs_step"] = lr * buf_norm[k]   # use this instead of relative_step for betas
+
+                    ## Now add all of the stats for this parameter to the list
+                    group_stats.append((id(p), pstats))
                     
             self.last_stats[gi] = group_stats
 

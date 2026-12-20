@@ -131,8 +131,7 @@ VIEWS = (
     ("by_category", ("category",),         False),  # e.g. by_category/norm/gamma
     ("by_group",    ("group",),            False),  # e.g. by_group/lars
 )
-FINE_METRICS = {"relative_step_interval_max", "grad_norm_interval_max",
-                "l2_over_init", "agg_log_rate_per_step", "trust_ratio_median"}
+FINE_METRICS = {"relative_step_interval_max", "grad_norm_interval_max", "l2_over_init"}
 
 def view_keys(f):
     return [(f"{view}/" + "/".join(f[k] for k in keys), fine) for view, keys, fine in VIEWS]
@@ -294,7 +293,7 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
             f = fields.get(pid, unlabelled)
 
             for key in view_keys(f):
-                for q in ("relative_step", "decay_ratio", "radial_cos"):
+                for q in ("relative_step", "decay_ratio"):
                     snapshot[key][q].append(s[q])
                 if f["group"] != "omit":
                     snapshot[key]["trust_ratio"].append(s["trust_ratio"])
@@ -311,11 +310,6 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
             # Current L2 norm of the view relative to its norm at initialisation:
             # sqrt(sum ||w||^2 / sum ||w_0||^2). Steady growth signals slow norm accumulation
             put(key, "l2_over_init", math.sqrt(sq / init_sq))
-        if pre_sq > 0:
-            log_rate = 0.5 * math.log(sq / pre_sq)
-            # Log of the view's norm ratio across this one step, log(||w_after|| / ||w_before||).
-            # Positive means the norm is growin
-            put(key, "agg_log_rate_per_step", log_rate)
         # Number of tensors in a LARS group whose trust ratio fell back to 1 because the
         # weight or update norm was zero. These take an unscaled step at the full LARS LR,
         # so this should be 0 after the first few steps.
@@ -326,11 +320,6 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
     #       relative to the weight.
     #   decay_ratio_median:   weight_decay * ||w|| / ||grad||, the strength of weight decay
     #       relative to the gradient. Near 0 means decay has no real effect.
-    #   radial_cos_median:    cosine between the applied update and w. Positive means the
-    #       step grows ||w||, negative means it shrinks it; persistently positive values
-    #       indicate norm growth.
-    #   trust_ratio_median:   trust_coef * ||w|| / ||grad + wd * w||, the per-tensor LR
-    #       multiplier LARS applies. LARS group only, since it is fixed at 1 for omit.
     for key, quantities in snapshot.items():
         for q, vals in quantities.items():
             v = torch.tensor(vals, dtype=torch.float64)
