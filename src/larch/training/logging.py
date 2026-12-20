@@ -149,7 +149,7 @@ MEDIAN_METRICS = ("relative_step", "decay_ratio", "adam_step_rms", "abs_step")
 MAX_METRICS = ("adam_step_max",)
 
 def view_keys(f):
-    return [(f"{view}/" + "/".join(f[k] for k in keys), fine) for view, keys, fine in VIEWS]
+    return [(f"{view}/" + "/".join(f[k] for k in keys), restricted) for view, keys, restricted in VIEWS]
 
 BN_QUANTILES = (("min", 0.0), ("p1", 0.01), ("p10", 0.1), ("p50", 0.5),
                 ("p90", 0.9), ("p99", 0.99), ("max", 1.0))
@@ -263,8 +263,8 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
     if writer is None: return
 
     def put(key, metric, value):
-        k, fine = key
-        if not fine or metric in RESTRICTED_VIEW_METRICS:
+        k, restricted = key
+        if not restricted or metric in RESTRICTED_VIEW_METRICS:
             writer.add_scalar(f"lars_{k}/{metric}", value, global_iter)
     
     ## Assemble a list of groupings that each parameter belongs to
@@ -324,7 +324,7 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
                 if q in MAX_METRICS:
                     put(key, f"{q}_max", max(vals))
                 else:
-                    put(key, f"{q}_median", statistics.median(vals))
+                    put(key, f"{q}_median", torch.tensor(vals, dtype=torch.float64).median().item())
 
     for gi, g in enumerate(optimizer.param_groups):
         writer.add_scalar(f"lars_by_group/{g.get('group_name', gi)}/lr", g["lr"], global_iter)
