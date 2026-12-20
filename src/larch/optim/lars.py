@@ -26,11 +26,13 @@ class LARS(torch.optim.Optimizer):
         )
         super().__init__(params, defaults)
 
-        # Diagnostics from the most recent step.
+        # Per-tensor snapshot from the most recent collect_stats step:
+        # group_idx -> (ids tuple, (P, len(STAT_KEYS)) tensor)
         self.last_stats = {}
-        # id(p) -> tensor([relative_step, grad_norm])
+        # Interval maxima banked when a group's set of tensors changes:
+        # id(p) -> tensor([relative_step, grad_norm, adam_surprise])
         self.interval_max = {}
-        # group_idx -> (ids tuple, (P, 2) running max)
+        # group_idx -> (ids tuple, (P, 3) running max since last pop)
         self._imax = {}
 
     def _update_interval_max(self, gi, params, current):
@@ -185,8 +187,6 @@ class LARS(torch.optim.Optimizer):
                     tuple(id(p) for p in params),
                     self._snapshot(params, states, bufs, lr, wd, use_adam,
                                    weight_norm, grad_norm, buf_norm, relative_step, valid))
-
-            self.last_stats[gi] = group_stats
 
             
 class LARS_WSDScheduler:

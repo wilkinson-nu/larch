@@ -4,6 +4,7 @@ import math
 import torch
 import torch.nn as nn
 
+## This is messy and should be fixed later...
 from larch.optim.lars import STAT_KEYS
 
 ## A simply logging utility
@@ -127,19 +128,20 @@ def param_fields(optimizer, modules):
                                      layer=layer, category=f"{kind}/{role}")
     return fields
 
+
 VIEWS = (
     ("by_layer",    ("layer", "category"), True),   # e.g. by_layer/layer2/norm/gamma
-    ("by_layer",    ("layer", "group"),    False),  # e.g. by_layer/layer2/omit
+    ("by_layer",    ("layer", "group"),    True),   # e.g. by_layer/layer2/omit
     ("by_category", ("category",),         False),  # e.g. by_category/norm/gamma
     ("by_group",    ("group",),            False),  # e.g. by_group/lars
 )
 
-# Metrics also logged in the fine per-layer/category view (by_layer/<layer>/<category>).
+# Metrics also logged in the restricted view per-layer/category view (by_layer/<layer>/<category>).
 # Everything else appears only in the coarse views. 
 #   l2_over_init               -> which layer's norm is growing (head/final runs away first)
 #   relative_step_interval_max -> where sudden step jumps start (early instability warning)
 #   adam_surprise_interval_max -> which Adam tensors spike (e.g. layer-4 betas before GeM)
-FINE_METRICS = {"l2_over_init", "relative_step_interval_max", "adam_surprise_interval_max"}
+RESTRICTED_VIEW_METRICS = {"l2_over_init", "relative_step_interval_max", "adam_surprise_interval_max"}
 
 MEDIAN_METRICS = ("relative_step", "decay_ratio", "adam_step_rms", "abs_step")
 
@@ -262,7 +264,7 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
 
     def put(key, metric, value):
         k, fine = key
-        if not fine or metric in FINE_METRICS:
+        if not fine or metric in RESTRICTED_VIEW_METRICS:
             writer.add_scalar(f"lars_{k}/{metric}", value, global_iter)
     
     ## Assemble a list of groupings that each parameter belongs to
