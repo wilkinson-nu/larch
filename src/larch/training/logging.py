@@ -131,7 +131,10 @@ VIEWS = (
     ("by_category", ("category",),         False),  # e.g. by_category/norm/gamma
     ("by_group",    ("group",),            False),  # e.g. by_group/lars
 )
-FINE_METRICS = {"relative_step_interval_max", "grad_norm_interval_max", "l2_over_init"}
+FINE_METRICS = {"relative_step_interval_max", "grad_norm_interval_max", "l2_over_init", "adam_surprise_interval_max"}
+
+MAX_METRICS = ("adam_step_max", "adam_surprise_max")
+MEDIAN_METRICS = ("relative_step", "decay_ratio", "adam_step_rms", "abs_step")
 
 def view_keys(f):
     return [(f"{view}/" + "/".join(f[k] for k in keys), fine) for view, keys, fine in VIEWS]
@@ -260,11 +263,11 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
     if interval:
         pids = list(interval)
         values = torch.stack([interval[pid] for pid in pids]).float().cpu()
-        interval_max = defaultdict(lambda: torch.zeros(2))
+        interval_max = defaultdict(lambda: torch.zeros(3))
         for pid, v in zip(pids, values):
             for key in view_keys(fields.get(pid, unlabelled)):
                 interval_max[key] = torch.maximum(interval_max[key], v)
-        for key, (rel_max, grad_max) in interval_max.items():
+        for key, (rel_max, grad_max, surprise_max) in interval_max.items():
             ## Largest single-tensor relative step, lr * ||momentum buffer|| / ||w||
             ## For LARS, should be ~lr * trust_coef * momentum amplification
             ## Non-LARS should be more sensitive to the raw gradient
@@ -272,6 +275,10 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
             ## Largest single-tensor raw gradient norm (before decay and LARS scaling) since last log
             put(key, "grad_norm_interval_max", grad_max.item())
 
+            ## This only gets a value for adam parameters
+            if surprise_max > 0:
+                put(key, "adam_surprise_interval_max", surprise_max.item())
+            
     # Snapshot medians from the most recent step.
     snapshot = defaultdict(lambda: defaultdict(list))
     totals = defaultdict(lambda: [0.0, 0.0, 0.0, 0])  # sq, init_sq, pre_sq, fallback count
@@ -293,7 +300,7 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
             f = fields.get(pid, unlabelled)
 
             for key in view_keys(f):
-                for q in ("relative_step", "decay_ratio"):
+                for q in MEDIAN_METRICS + MAX_METRICS:
                     snapshot[key][q].append(s[q])
                 if f["group"] != "omit":
                     snapshot[key]["trust_ratio"].append(s["trust_ratio"])
@@ -315,19 +322,16 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
         # so this should be 0 after the first few steps.
         put(key, "fallback_count", n_fallback)
 
-    # Median over tensors in the view (every tensor counts equally), latest step only:
-    #   relative_step_median: lr * ||momentum buffer|| / ||w||, the applied step size
-    #       relative to the weight.
-    #   decay_ratio_median:   weight_decay * ||w|| / ||grad||, the strength of weight decay
-    #       relative to the gradient. Near 0 means decay has no real effect.
     for key, quantities in snapshot.items():
         for q, vals in quantities.items():
             v = torch.tensor(vals, dtype=torch.float64)
             v = v[torch.isfinite(v)]
             if not v.numel():
                 continue
-            med = v.median().item()
-            put(key, f"{q}_median", med)
+            if q in MAX_METRICS:
+                put(key, f"{q}_max", v.max().item())
+            else:
+                put(key, f"{q}_median", v.median().item())
 
     for gi, g in enumerate(optimizer.param_groups):
         writer.add_scalar(f"lars_by_group/{g.get('group_name', gi)}/lr", g["lr"], global_iter)

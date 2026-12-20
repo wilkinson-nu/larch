@@ -178,9 +178,16 @@ class LARS(torch.optim.Optimizer):
                 fallback = (~valid) if valid is not None else torch.zeros_like(weight_norm, dtype=torch.bool)
                 decay_ratio = wd * weight_norm / grad_norm.clamp_min(1e-12)
                 rel_nan = torch.where(weight_norm > 0, relative_step, float("nan"))
-                for k, (p, s) in enumerate(zip(params, states)):
 
-                    pstats = {
+                nan = torch.full_like(weight_norm, float("nan"))
+                if use_adam:
+                    step_max, step_rms, surprise_max = adam_extra.unbind(1)
+                    abs_step = lr * buf_norm
+                else:
+                    step_max = step_rms = surprise_max = abs_step = nan
+
+                for k, (p, s) in enumerate(zip(params, states)):
+                    group_stats.append((id(p), {
                         "weight_norm": weight_norm[k],
                         "grad_norm": grad_norm[k],
                         "relative_step": rel_nan[k],
@@ -191,16 +198,11 @@ class LARS(torch.optim.Optimizer):
                         "init_sq": s["init_sq"],
                         "pre_sq": pre_sq[k],
                         "fallback": fallback[k],
-                    }
-
-                    if use_adam:
-                        pstats["adam_step_max"] = adam_extra[k, 0]
-                        pstats["adam_step_rms"] = adam_extra[k, 1]
-                        pstats["adam_surprise_max"] = adam_extra[k, 2]
-                        pstats["abs_step"] = lr * buf_norm[k]   # use this instead of relative_step for betas
-
-                    ## Now add all of the stats for this parameter to the list
-                    group_stats.append((id(p), pstats))
+                        "adam_step_max": step_max[k],
+                        "adam_step_rms": step_rms[k],
+                        "adam_surprise_max": surprise_max[k],
+                        "abs_step": abs_step[k],
+                    }))
                     
             self.last_stats[gi] = group_stats
 
