@@ -388,7 +388,7 @@ def run_training(rank, local_rank, world_size, args):
                     keys = list(proj_logs)
                     vals = torch.stack([proj_logs[k].float() for k in keys]).tolist()
                     for k, v in zip(keys, vals):
-                        log_scalar(writer, metrics, f"loss_diag/{k}", v, global_iter)
+                        log_scalar(writer, metrics, f"loss_iter/{k}", v, global_iter)
                 extra_logging_loss_vals = []
             
             
