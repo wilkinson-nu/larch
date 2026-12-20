@@ -681,6 +681,7 @@ def build_parser():
     parser.add_argument('--dropout', type=float)
     parser.add_argument('--weight_decay', type=float)
     parser.add_argument('--weight_decay_head', type=int, choices=[0,1])
+    parser.add_argument('--weight_decay_res_gamma', type=float)    
     parser.add_argument('--norm_encoder', type=int, choices=[0,1])
     parser.add_argument('--non_lars_lr_scale', type=float)
     parser.add_argument('--non_lars_weight_decay', type=float)

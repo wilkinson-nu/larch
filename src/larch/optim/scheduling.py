@@ -30,6 +30,7 @@ def get_opt_and_sched(args, encoder, heads, total_steps, world_size, print_debug
                                       bool(args.weight_decay_head),
                                       args.non_lars_lr_scale,
                                       args.non_lars_weight_decay,
+                                      res_gamma_wd=args.weight_decay_res_gamma,
                                       omit_adam_lr=omit_adam_lr,
                                       print_debug=print_debug)
     
@@ -99,97 +100,77 @@ def build_param_groups(encoder,
                        heads,
                        weight_decay,
                        weight_decay_head=False,
-                       non_lars_lr_scale=1.0,
+                       non_lars_lr_scale=1.0,   # SGD branch only
                        non_lars_weight_decay=0.0,
+                       res_gamma_wd=0.0,
                        omit_adam_lr=None,
                        omit_betas=(0.9, 0.95),
                        print_debug=False):
     """
-    This works for both Adam and LARS.
+    Four groups, for both the Adam and SGD non-LARS branches:
+      enc       : encoder weights          -> LARS, weight_decay
+      omit      : 1-D params and biases    -> Adam/SGD, non_lars_weight_decay
+      head      : head weights             -> LARS, weight_decay if weight_decay_head
+      res_gamma : encoder residual gammas  -> Adam/SGD, res_gamma_wd
+                  (0 = identity block, so decaying toward 0 is a sensible prior and
+                  stops gamma absorbing scale removed from the decayed LARS weights)
+
+    WD meaning differs by branch. Adam is decoupled: shrink per step = adam_lr * wd.
+    SGD is coupled into the gradient: shrink per step ~ lr * lr_scale * wd / (1 - momentum).
+    The same res_gamma_wd value is therefore not comparable across branches.
     """
-    
-    enc_params  = []
-    omit_params = []
-    head_params = []
+    res_gamma_ids = set()
+    if encoder is not None:
+        res_gamma_ids = {id(p) for p in encoder.residual_gammas() if p is not None}
 
-    enc_names  = []
-    omit_names = []
-    head_names = []
+    buckets = {k: ([], []) for k in ("enc", "omit", "head", "res_gamma")}
 
+    def add(module, weight_bucket, prefix=""):
+        for name, p in module.named_parameters():
+            if not p.requires_grad:
+                continue
+            if id(p) in res_gamma_ids:
+                key = "res_gamma"
+            elif p.ndim == 1 or name.endswith(".bias"):
+                key = "omit"
+            else:
+                key = weight_bucket
+            buckets[key][0].append(p)
+            buckets[key][1].append(prefix + name)
 
     if encoder is not None:
-        for name, param in encoder.named_parameters():
-            if not param.requires_grad:
-                continue
+        add(encoder, "enc")
+    for head_name, module in heads.items():
+        add(module, "head", prefix=f"{head_name}.")
 
-            if param.ndim == 1 or name.endswith(".bias"):
-                omit_params.append(param)
-                omit_names.append(name)
-            else:
-                enc_params .append(param)
-                enc_names .append(name)
-            
-    for module in list(heads.values()):
-        for name, param in module.named_parameters():
-            if not param.requires_grad:
-                continue
+    n_found = len(buckets["res_gamma"][0])
+    if n_found != len(res_gamma_ids):
+        raise RuntimeError(f"Found {n_found} of {len(res_gamma_ids)} residual gammas "
+                           "among trainable encoder parameters")
 
-            if param.ndim == 1 or name.endswith(".bias"):
-                omit_params.append(param)
-                omit_names.append(name)
-            else:
-                head_params.append(param)
-                head_names.append(name)
-                
-    ## sort out weight logic
-    head_weight_decay = weight_decay if weight_decay_head else 0.0
+    non_lars = dict(lars_exclude=True,
+                    adam=omit_adam_lr is not None,
+                    adam_lr=omit_adam_lr,
+                    adam_betas=omit_betas,
+                    lr_scale=non_lars_lr_scale)
+
+    spec = [  # (name, weight decay, extra settings). res_gamma last: keeps existing group indices
+        ("enc",       weight_decay,                                   dict(lars_exclude=False)),
+        ("omit",      non_lars_weight_decay,                          non_lars),
+        ("head",      weight_decay if weight_decay_head else 0.0,     dict(lars_exclude=False)),
+        ("res_gamma", res_gamma_wd,                                   non_lars),
+    ]
+    groups = [dict(group_name=name, params=buckets[name][0], names=buckets[name][1],
+                   weight_decay=wd, **extra)
+              for name, wd, extra in spec]
 
     if print_debug:
         print0("Parameter groups:")
-        print0(f"ENCODER ({len(enc_params)} parameters):")
-        for name, param in zip(enc_names, enc_params):
-            print0(f"  LARS + WD:       {name:60s} {tuple(param.shape)}")
+        for g in groups:
+            opt = "LARS" if not g["lars_exclude"] else ("AdamW" if g.get("adam") else "SGD")
+            print0(f"{g['group_name'].upper()} ({len(g['params'])} tensors): "
+                   f"{opt}, wd={g['weight_decay']:g}")
+            for name, p in zip(g["names"], g["params"]):
+                print0(f"  {name:60s} {tuple(p.shape)}")
 
-        print0(f"OMITTED ({len(omit_params)} parameters):")
-        for name, param in zip(omit_names, omit_params):
-            if omit_adam_lr is not None:
-                print0(f"  AdamW / NO WD:  {name:60s} {tuple(param.shape)}")
-            else:
-                print0(f"    SGD / NO WD:  {name:60s} {tuple(param.shape)}")
-                
-        print0(f"HEAD ({len(head_params)} parameters):")
-        for name, param in zip(head_names, head_params):
-            print0(
-                f"  LARS + "
-                f"{'WD' if weight_decay_head else 'NO WD':<6}:    "
-                f"{name:60s} {tuple(param.shape)}"
-            )
-    
-    return [
-        {
-            "group_name": "enc",
-            "params": enc_params,
-            "names": enc_names,
-            "weight_decay": weight_decay,
-            "lars_exclude": False
-        },
-        {
-            "group_name": "omit",
-            "params": omit_params,
-            "names": omit_names,
-            "adam": omit_adam_lr is not None,
-            "adam_lr": omit_adam_lr,
-            "adam_betas": omit_betas,
-            "weight_decay": non_lars_weight_decay,
-            "lars_exclude": True,
-            "lr_scale": non_lars_lr_scale
-        },
-        {
-            "group_name": "head",
-            "params": head_params,
-            "names": head_names,
-            "weight_decay": head_weight_decay,
-            "lars_exclude": False
-        },
-    ]
-
+    return groups

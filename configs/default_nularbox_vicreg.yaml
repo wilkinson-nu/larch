@@ -25,6 +25,7 @@ lars_momentum: 0.9
 dropout: 0.0
 weight_decay: 1.0e-6
 weight_decay_head: 1
+weight_decay_res_gamma: 0
 norm_encoder: 0
 non_lars_lr_scale: 0.03
 non_lars_weight_decay: 0.0
