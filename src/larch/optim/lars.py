@@ -1,6 +1,11 @@
 import torch
 from math import cos, pi, sqrt, isclose
 
+# Per-tensor snapshot columns (collect_stats steps only). The logger relies on this order.
+STAT_KEYS = ("relative_step", "decay_ratio", "sq", "init_sq", "fallback",
+             "abs_step", "adam_step_max", "adam_step_rms")
+# Interval-max columns, tracked every step: relative_step, grad_norm, adam_surprise.
+
 class LARS(torch.optim.Optimizer):
     def __init__(
         self,
@@ -27,7 +32,44 @@ class LARS(torch.optim.Optimizer):
         self.interval_max = {}
         # group_idx -> (ids tuple, (P, 2) running max)
         self._imax = {}
-        
+
+    def _update_interval_max(self, gi, params, current):
+        """Running per-tensor max of `current` (P, 3) since the last pop_interval_max()."""
+        ids = tuple(id(p) for p in params)
+        prev = self._imax.get(gi)
+        if prev is not None and prev[0] == ids:
+            current = torch.maximum(prev[1], current)
+        elif prev is not None:
+            self._flush(*prev)  # set of tensors with gradients changed: bank the old maxima
+        self._imax[gi] = (ids, current)
+
+    def _snapshot(self, params, states, bufs, lr, wd, use_adam,
+                  weight_norm, grad_norm, buf_norm, relative_step, valid):
+        """Per-tensor stats after the update: (P, len(STAT_KEYS)) float64 tensor."""
+        nan = torch.full_like(weight_norm, float("nan"))
+        if use_adam:
+            numel = torch.tensor([b.numel() for b in bufs],
+                                 device=buf_norm.device, dtype=buf_norm.dtype)
+            adam_cols = [lr * buf_norm,                                 # abs_step
+                         torch.stack([b.abs().amax() for b in bufs]),   # adam_step_max (~1 normal, ->3 stale v)
+                         buf_norm / numel.sqrt()]                       # adam_step_rms (~1 = steady drift)
+        else:
+            adam_cols = [nan, nan, nan]
+        # decay_ratio: decay relative to what it competes with. LARS adds wd*w to the
+        # gradient; Adam decays separately, so compare lr*wd*||w|| with lr*||buf||.
+        ref = buf_norm if use_adam else grad_norm
+        fallback = (~valid) if valid is not None else torch.zeros_like(weight_norm, dtype=torch.bool)
+        cols = [
+            torch.where(weight_norm > 0, relative_step, nan),
+            wd * weight_norm / ref.clamp_min(1e-12),
+            torch.stack([p.double().pow(2).sum() for p in params]),   # sq (post-update)
+            torch.stack([s["init_sq"] for s in states]),
+            fallback,
+            *adam_cols,
+        ]
+        return torch.stack([c.double() for c in cols], dim=1)
+    
+    
     def _flush(self, ids, vals):
         for pid, row in zip(ids, vals.unbind(0)):
             prev = self.interval_max.get(pid)
@@ -58,7 +100,6 @@ class LARS(torch.optim.Optimizer):
 
             params = [p for p in group["params"] if p.grad is not None]
             if not params:
-                self.last_stats[gi] = []
                 continue
             grads = [p.grad for p in params]
             states = [self.state[p] for p in params]
@@ -124,86 +165,27 @@ class LARS(torch.optim.Optimizer):
                         b.addcmul_(u, q)
 
             buf_norm = torch.stack(torch._foreach_norm(bufs))
-
-            # Keep track of the maximum values between logging steps
-            relative_step = torch.where(
-                weight_norm > 0, lr * buf_norm / weight_norm.clamp_min(1e-12),
-                torch.zeros_like(buf_norm))
-
+            # lr * ||buf|| / ||w||: applied step relative to the weight (0 for zero-norm weights)
+            relative_step = torch.where(weight_norm > 0,
+                                        lr * buf_norm / weight_norm.clamp_min(1e-12),
+                                        torch.zeros_like(buf_norm))
+            # adam_surprise: max over elements of |g| / (sqrt(v_hat) + eps).
+            #   ~1 stationary; >> 1 spike after a quiet stretch (stale v_hat, oversized step).
+            #   Capped at ~1/sqrt(1 - b2) (~31.6 for b2 = 0.999). 0 for non-Adam groups.
             surprise = (torch.stack([(g.abs() / d).amax() for g, d in zip(grads, denom)])
                         if use_adam else torch.zeros_like(grad_norm))
-            
-            # Running interval max as one (P, 2) tensor per group
-            current = torch.stack([relative_step, grad_norm, surprise], dim=1)
-            ids = tuple(id(p) for p in params)
-            prev = self._imax.get(gi)
-            if prev is not None and prev[0] == ids:
-                self._imax[gi] = (ids, torch.maximum(prev[1], current))
-            else:
-                if prev is not None:
-                    self._flush(*prev)
-                self._imax[gi] = (ids, current)
-
-            # Needs the pre-update weights. The applied update is -lr * buf,
-            # so a positive value means the step increases ||p||.
-            if collect_stats:
-                pre_sq = [p.double().pow(2).sum() for p in params]
-                dots = torch.stack([torch.dot(b.flatten(), p.flatten())
-                                    for b, p in zip(bufs, params)])
-                radial_cos = -dots / (buf_norm * weight_norm).clamp_min(1e-12)
-
-                if use_adam:
-                    # adam_surprise_max: max over elements of |g| / (sqrt(v_hat) + eps).
-                    #   The current gradient relative to its running RMS (Adam's second moment).
-                    #   ~1    -> gradient is in line with its recent history (stationary)
-                    #   >> 1  -> spike after a quiet stretch: v_hat has decayed, so Adam's step
-                    #            will be oversized until v catches up (check adam_step_max -> ~3)
-                    #   Capped at ~1/sqrt(1 - b2) (~31.6 for b2 = 0.999), because v_hat already
-                    #   includes the current gradient. Values near the cap mean "maximally stale".
-                    #   Persistent large values: raise b2 or eps. Logged as an interval max,
-                    #   since spikes last only a few steps.
-                    adam_extra = torch.stack([
-                        torch.stack([b.abs().amax(),
-                                     b.pow(2).mean().sqrt(),
-                                     (g.abs() / d).amax()])
-                        for g, d, b in zip(grads, denom, bufs)
-                    ])
+            self._update_interval_max(
+                gi, params, torch.stack([relative_step, grad_norm, surprise], dim=1))
 
             ## Actually apply the update
             torch._foreach_add_(params, bufs, alpha=-lr)
 
-            group_stats = []
             if collect_stats:
-                post_sq = [p.double().pow(2).sum() for p in params]
-                fallback = (~valid) if valid is not None else torch.zeros_like(weight_norm, dtype=torch.bool)
-                decay_ratio = wd * weight_norm / grad_norm.clamp_min(1e-12)
-                rel_nan = torch.where(weight_norm > 0, relative_step, float("nan"))
+                self.last_stats[gi] = (
+                    tuple(id(p) for p in params),
+                    self._snapshot(params, states, bufs, lr, wd, use_adam,
+                                   weight_norm, grad_norm, buf_norm, relative_step, valid))
 
-                nan = torch.full_like(weight_norm, float("nan"))
-                if use_adam:
-                    step_max, step_rms, surprise_max = adam_extra.unbind(1)
-                    abs_step = lr * buf_norm
-                else:
-                    step_max = step_rms = surprise_max = abs_step = nan
-
-                for k, (p, s) in enumerate(zip(params, states)):
-                    group_stats.append((id(p), {
-                        "weight_norm": weight_norm[k],
-                        "grad_norm": grad_norm[k],
-                        "relative_step": rel_nan[k],
-                        "decay_ratio": decay_ratio[k],
-                        "radial_cos": radial_cos[k],
-                        "trust_ratio": trust_ratio[k],
-                        "sq": post_sq[k],
-                        "init_sq": s["init_sq"],
-                        "pre_sq": pre_sq[k],
-                        "fallback": fallback[k],
-                        "adam_step_max": step_max[k],
-                        "adam_step_rms": step_rms[k],
-                        "adam_surprise_max": surprise_max[k],
-                        "abs_step": abs_step[k],
-                    }))
-                    
             self.last_stats[gi] = group_stats
 
             

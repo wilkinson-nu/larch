@@ -4,6 +4,8 @@ import math
 import torch
 import torch.nn as nn
 
+from larch.optim.lars import STAT_KEYS
+
 ## A simply logging utility
 def log_scalar(writer, metrics, name, value, step):
     if writer is not None:
@@ -131,10 +133,18 @@ VIEWS = (
     ("by_category", ("category",),         False),  # e.g. by_category/norm/gamma
     ("by_group",    ("group",),            False),  # e.g. by_group/lars
 )
-FINE_METRICS = {"relative_step_interval_max", "grad_norm_interval_max", "l2_over_init", "adam_surprise_interval_max"}
 
-MAX_METRICS = ("adam_step_max", "adam_surprise_max")
+# Metrics also logged in the fine per-layer/category view (by_layer/<layer>/<category>).
+# Everything else appears only in the coarse views. 
+#   l2_over_init               -> which layer's norm is growing (head/final runs away first)
+#   relative_step_interval_max -> where sudden step jumps start (early instability warning)
+#   adam_surprise_interval_max -> which Adam tensors spike (e.g. layer-4 betas before GeM)
+FINE_METRICS = {"l2_over_init", "relative_step_interval_max", "adam_surprise_interval_max"}
+
 MEDIAN_METRICS = ("relative_step", "decay_ratio", "adam_step_rms", "abs_step")
+
+## This is looging for spikes
+MAX_METRICS = ("adam_step_max",)
 
 def view_keys(f):
     return [(f"{view}/" + "/".join(f[k] for k in keys), fine) for view, keys, fine in VIEWS]
@@ -183,6 +193,7 @@ def log_weight_norms(optimizer, modules, writer, iteration, near_zero_gamma=0.05
     ## Save information
     for key, v in sq.items():
         ## L2 norm of all parameters in this view: sqrt(sum of ||w||^2 over every tensor in it)
+        ## Kind of redundant with l2_over_init for LARS logging
         writer.add_scalar(f"wgt_{key}", math.sqrt(v), iteration)
     for bn_key, (neg, near, n) in gamma.items():
         ## Fraction of BN gamma entries that are negative (excluding residual gammas)
@@ -283,55 +294,35 @@ def log_lars_diagnostics(optimizer, modules, writer, global_iter):
     snapshot = defaultdict(lambda: defaultdict(list))
     totals = defaultdict(lambda: [0.0, 0.0, 0.0, 0])  # sq, init_sq, pre_sq, fallback count
 
-    entries = [
-        (pid, stats)
-        for group_stats in optimizer.last_stats.values()
-        for pid, stats in group_stats
-    ]
-    
+    entries = list(optimizer.last_stats.values())
     if entries:
-        rows = torch.stack([
-            torch.stack(tuple(stats.values()))
-            for _, stats in entries
-        ]).cpu().tolist()
+        pids = [pid for ids, _ in entries for pid in ids]
+        rows = torch.cat([t for _, t in entries]).cpu().tolist()  # one GPU->CPU transfer
+        c = {k: i for i, k in enumerate(STAT_KEYS)}
 
-        for (pid, stats), row in zip(entries, rows):
-            s = dict(zip(stats, row))
-            f = fields.get(pid, unlabelled)
-
-            for key in view_keys(f):
+        snapshot = defaultdict(lambda: defaultdict(list))
+        totals = defaultdict(lambda: [0.0, 0.0, 0])  # sq, init_sq, fallback count
+        for pid, row in zip(pids, rows):
+            for key in view_keys(fields.get(pid, unlabelled)):
                 for q in MEDIAN_METRICS + MAX_METRICS:
-                    snapshot[key][q].append(s[q])
-                if f["group"] != "omit":
-                    snapshot[key]["trust_ratio"].append(s["trust_ratio"])
-
+                    if math.isfinite(row[c[q]]):  # NaN = not applicable (e.g. Adam stats on LARS)
+                        snapshot[key][q].append(row[c[q]])
                 t = totals[key]
-                t[0] += s["sq"]
-                t[1] += s["init_sq"]
-                t[2] += s["pre_sq"]
-                t[3] += int(s["fallback"])
+                t[0] += row[c["sq"]]
+                t[1] += row[c["init_sq"]]
+                t[2] += int(row[c["fallback"]])
 
-    # Aggregate quantities: sums over every tensor in the view.
-    for key, (sq, init_sq, pre_sq, n_fallback) in totals.items():
-        if init_sq > 0:  # all-zero-init views (e.g. residual gamma, biases) have no ratio
-            # Current L2 norm of the view relative to its norm at initialisation:
-            # sqrt(sum ||w||^2 / sum ||w_0||^2). Steady growth signals slow norm accumulation
-            put(key, "l2_over_init", math.sqrt(sq / init_sq))
-        # Number of tensors in a LARS group whose trust ratio fell back to 1 because the
-        # weight or update norm was zero. These take an unscaled step at the full LARS LR,
-        # so this should be 0 after the first few steps.
-        put(key, "fallback_count", n_fallback)
+        for key, (sq, init_sq, n_fallback) in totals.items():
+            if init_sq > 0:  # all-zero-init views have no ratio
+                put(key, "l2_over_init", math.sqrt(sq / init_sq))
+            put(key, "fallback_count", n_fallback)  # must be 0 after the first few steps
 
-    for key, quantities in snapshot.items():
-        for q, vals in quantities.items():
-            v = torch.tensor(vals, dtype=torch.float64)
-            v = v[torch.isfinite(v)]
-            if not v.numel():
-                continue
-            if q in MAX_METRICS:
-                put(key, f"{q}_max", v.max().item())
-            else:
-                put(key, f"{q}_median", v.median().item())
+        for key, quantities in snapshot.items():
+            for q, vals in quantities.items():
+                if q in MAX_METRICS:
+                    put(key, f"{q}_max", max(vals))
+                else:
+                    put(key, f"{q}_median", statistics.median(vals))
 
     for gi, g in enumerate(optimizer.param_groups):
         writer.add_scalar(f"lars_by_group/{g.get('group_name', gi)}/lr", g["lr"], global_iter)
