@@ -45,7 +45,7 @@ THRESHOLD=0
 
 ## Directory to save to
 OUTNAME=${GEN_NAME}_${TUNE}_${EXPT_NAME}
-OUTDIR_ROOT="${CFS}/users/${USER}/NULARBOX/${OUTNAME}"
+OUTDIR_ROOT="${CFS}/dune/users/cwilk/NULARBOX/${OUTNAME}"
 
 ## Get the REPO path based on where we are
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
