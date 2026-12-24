@@ -1,6 +1,6 @@
-import sys
 import os
 import ROOT
+from collections import defaultdict
 from glob import glob
 import h5py
 import numpy as np
@@ -16,11 +16,18 @@ from larch.datasets.nularbox.truth_labels import PARTICLE_STACK_DTYPE, EVENT_LAB
 
 
 ## TODO: look at more "event shape" variables --> probably only interesting for 3D
-## TODO: Do the k0L decay in the detector?
-## TODO: Count detached vertices? --> neutron producing a detached vertex, or lambda? Or k0s in detector?
 
 ## This is not something to be taken lightly as it will dump out an image for every event...
 make_plots = False
+
+## For assessing containment
+NEUTRAL_PDGS = {22, 111, 130, 310, 311, 2112, 3122, 3212, 3322}
+
+## What can leave a track?
+TRACK_PDGS = {13, 211, 321, 2212, 3112, 3222, 3312, 3334}
+
+def is_track(pdg):
+    return abs(pdg) in TRACK_PDGS or abs(pdg) > 1000000000
 
 ## Extract event segments into numpy arrays to vectorize the loops
 def extract_segments(event):
@@ -61,12 +68,15 @@ def extract_segments(event):
 
 ## Return a dictionary of masks which attribute segments to trajectories
 ## based on their primary contributor
-def get_excluded_masks(event, low_energy_cut=10.0, use_kinetic=True):
+def get_excluded_masks(event, low_energy_cut=10.0, min_gap=20.0):
     trajs = event.Trajectories
     n = len(trajs)
     neutron = np.zeros(n, bool)
-    k0l = np.zeros(n, bool)
     lowe = np.zeros(n, bool)
+    detached = np.zeros(n, bool)
+    pdgs = np.zeros(n, np.int64)
+    start = np.zeros((n, 3))
+    
     for i, traj in enumerate(trajs):
         if int(traj.GetTrackId()) != i:
             raise RuntimeError(f"TrackId {traj.GetTrackId()} != index {i}")
@@ -78,18 +88,29 @@ def get_excluded_masks(event, low_energy_cut=10.0, use_kinetic=True):
 
         ## Is this trajectory a child?
         inherit = parent >= 0
+
+        pdgs[i] = pdg
+        pos = traj.Points[0].GetPosition()
+        start[i] = pos.X(), pos.Y(), pos.Z()
         
         ## Neutrons and descendents
         neutron[i] = abs(pdg) == 2112 or (inherit and neutron[parent])
 
-        ## Same treatment for k0ls
-        k0l[i] = pdg == 130 or (inherit and k0l[parent])
-
         ## Remove very low energy fluff
-        energy = (mom.E() - mom.M()) if use_kinetic else mom.E()
+        energy = mom.E() - mom.M()
         lowe[i] = energy < low_energy_cut
-    return {"neutron": neutron, "k0l": k0l, "lowe": lowe,
-            "all": neutron | k0l | lowe}
+
+        ## Showers, and anything a neutral produced after a visible gap
+        from_gap = (inherit and abs(pdgs[parent]) in NEUTRAL_PDGS and
+                    np.linalg.norm(start[i] - start[parent]) > min_gap)
+        detached[i] = pdg == 22 or from_gap or (inherit and detached[parent])
+        
+    return {
+        "neutron": neutron,
+        "lowe": lowe,
+        "detached": detached,
+        "all": neutron | lowe
+    }
 
 ## Apply trajectory based masks to the segments
 def flag_segments(seg, masks):
@@ -303,9 +324,6 @@ def get_particle_counts(pdg_list):
     result["ncharged"] = result["nproton"] + result["npipm"] + result["nkapm"] + result["nmuon"]
     result["ncluster"] = result["ndeuteron"] + result["ntritium"] + result["nhelium3"] + result["nalpha"] + result["nnuclfrag"]
 
-    ## Scream if any particles we weren't expecting made it through
-    check_unrecognized_pdgs(pdg_list)
-
     return result
 
 
@@ -376,14 +394,14 @@ def exiting_muon(seg, muon_id, bbox, downstream=False):
 
 
 ## Check whether all hadronic activity is within the box
-## (excluding neutrons, k0Ls, low energy junk or extra neutrinos)
+## (excluding neutrons, low energy junk or anything produced with a visible gap)
 def hadron_contained_cut(seg, muon_id, bbox):
 
     ## Corners of the box of interest
     lo, hi = bbox
 
     ## Ignore any primary segments from the muon and any which have been flagged to be ignored
-    keep = (seg["prim"] != muon_id) & ~seg["excl_all"]
+    keep = (seg["prim"] != muon_id) & ~seg["excl_all"] & ~seg["excl_detached"]
 
     ## Check for any remaining segment start/stop points output the box
     for key in ("p1", "p0"):
@@ -422,7 +440,9 @@ def get_deposition_features(seg,
     edep_inside = {float(r): float(np.sum(E * sphere_fraction(p0, p1, float(r), c)))
                    for r in vertex_radii}
 
-    keep = (seg["contrib"] >= 0) & ~seg["excl_all"]
+    ## When deciding whether a primary is visible, do not include detached energy or excluded products from the assessment
+    keep = (seg["contrib"] >= 0) & ~seg["excl_all"] & ~seg["excl_detached"]
+    
     frac_out = 1.0 - sphere_fraction(p0[keep], p1[keep], visible_radius, c)
     ids, inv = np.unique(seg["prim"][keep], return_inverse=True)
     sums = np.bincount(inv.ravel(), weights=E[keep] * frac_out, minlength=len(ids))
@@ -581,19 +601,190 @@ def get_3D_image_from_event(seg, origin, voxel_size, img_lo, img_hi):
 
     return keys.astype(np.int32), vals.astype(np.float32)
 
-def save_projection(image, lo, size, xlabel, ylabel, path):
+## Text summary of the labels, for validation plots
+def format_labels(evt, labels, truth, visible):
+    lines = [
+        f"Event {evt}",
+        f"Mode:  {Mode.name_from_index(labels['mode'])}",
+        f"Enu:   {float(labels['enu']):.2f} GeV",
+        f"q0:    {float(labels['q0']):.2f} GeV",
+        "",
+        "CC topology",
+        f"  true: {CCTopology.name_from_index(labels['cctopology_truth'])}",
+        f"  vis.: {CCTopology.name_from_index(labels['cctopology_visible'])}",
+        "",
+        f"{'Primaries':<10}{'true':>6}{'vis.':>6}{'det.':>6}",
+    ]
+
+    ## Only pi0, k0 and lambda0 have a detached count
+    detached = {"npi0": "ndet_pi0", "nka0": "ndet_k0", "nlambda0": "ndet_lambda0"}
+    for name in ("nproton", "nneutron", "npip", "npim", "npi0", "nkapm", "nka0", "nlambda0", "ngamma"):
+        det = int(labels[detached[name]]) if name in detached else "-"
+        lines.append(f"{name[1:]:<10}{int(truth[name]):>6}{int(visible[name]):>6}{det:>6}")
+
+    lines += ["", f"{'Vertices':<10}{'att.':>6}{'det.':>6}"]
+    for thr in (20, 50, 100):
+        att, det = int(labels[f"nvtx_att_{thr}mev"]), int(labels[f"nvtx_det_{thr}mev"])
+        lines.append(f"{f'>{thr} MeV':<10}{att:>6}{det:>6}")
+
+    lines += ["", f"Michels: {int(labels['nmichel'])}"]
+    return "\n".join(lines)
+
+## Draw both projections with markers, and the labels in a panel on the right
+## markers is a list of (label, marker style, colour, (N, 3) pixel positions)
+def save_event_plot(image_xz, image_xy, lo, size, text, markers, path):
     cmap = cm.turbo.copy()
     cmap.set_under("#F0F0F0")
-    plt.figure(figsize=(7, 7))
-    plt.imshow(image.toarray(), origin='lower', vmin=1e-6, cmap=cmap)
-    plt.gca().add_patch(patches.Rectangle(lo, *size, linewidth=1, edgecolor='red',
-                                          facecolor='none', linestyle='dashed'))
-    plt.xlabel(xlabel)
-    plt.ylabel(ylabel)
-    plt.tight_layout()
-    plt.savefig(path)
-    plt.close()
+    fig, axes = plt.subplots(1, 3, figsize=(18, 7), gridspec_kw={"width_ratios": [1, 1, 0.5]})
 
+    ## The rows are always X, the columns are Z (axis 2) or Y (axis 1)
+    for ax, image, col, label in ((axes[0], image_xz, 2, "Z"), (axes[1], image_xy, 1, "Y")):
+        ax.imshow(image.toarray(), origin="lower", vmin=1e-6, cmap=cmap, interpolation="nearest")
+        ax.add_patch(patches.Rectangle((lo[col], lo[0]), size[col], size[0], linewidth=1,
+                                       edgecolor="red", facecolor="none", linestyle="dashed"))
+        xlim, ylim = ax.get_xlim(), ax.get_ylim()
+        for name, style, colour, pos in markers:
+            if len(pos) == 0: continue
+            ax.scatter(pos[:, col], pos[:, 0], marker=style, s=120, facecolor=colour,
+                       edgecolor="black", linewidth=0.8, label=name)
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
+        if ax.get_legend_handles_labels()[0]: ax.legend(loc="upper left")
+        ax.set_xlabel(label)
+        ax.set_ylabel("X")
+
+    axes[2].axis("off")
+    axes[2].text(0, 1, text, transform=axes[2].transAxes, va="top", family="monospace", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+
+
+## Split the deposits inside the box into tracks and showers
+def find_objects(event, seg, box_lo, box_hi, min_track=10.0, min_shower=5.0, end_tol=5.0, min_gap=20.0, merge=5.0):
+    trajs = event.Trajectories
+    n = len(trajs)
+    pdg = np.zeros(n, np.int64)
+    parent = np.full(n, -1, np.int64)
+    start, end = np.zeros((n, 3)), np.zeros((n, 3))
+    owner = np.arange(n)               # object each trajectory belongs to
+    chain = np.full(n, -1, np.int64)   # primary reached through neutrals only
+    cluster = np.full(n, -1, np.int64)  # detached vertex, or -1 if attached
+    seeds = defaultdict(list)           # detached vertices started by each neutral
+    michel = np.zeros(n, bool)
+
+    for i, t in enumerate(trajs):
+        pdg[i], parent[i] = int(t.GetPDGCode()), int(t.GetParentId())
+        points = t.Points
+        for arr, point in ((start, points[0]), (end, points[len(points) - 1])):
+            pos = point.GetPosition()
+            arr[i] = pos.X(), pos.Y(), pos.Z()
+
+        p = parent[i]
+        if p < 0:
+            chain[i] = i
+            continue
+
+        ## Don't credit a lambda or k0 with a daughter neutron's interactions
+        secondary_neutron = abs(pdg[p]) == 2112 and parent[p] >= 0
+        if abs(pdg[p]) in NEUTRAL_PDGS and not secondary_neutron:
+            chain[i] = chain[p]
+
+        ## Stay in the parent's vertex, unless there was a neutral gap
+        cluster[i] = cluster[p]
+        if abs(pdg[p]) in NEUTRAL_PDGS and np.linalg.norm(start[i] - start[p]) > min_gap:
+            ## Particles produced at the same point share a vertex
+            for s in seeds[p]:
+                if np.linalg.norm(start[i] - start[s]) <= merge:
+                    cluster[i] = s
+                    break
+            else:
+                cluster[i] = i
+                seeds[p].append(i)
+
+        if abs(pdg[p]) in (11, 22):
+            owner[i] = owner[p]        # part of the same shower
+        elif abs(pdg[i]) == 11 and is_track(pdg[p]):
+            if np.linalg.norm(start[i] - end[p]) > end_tol:
+                owner[i] = owner[p]    # delta ray, part of the track
+            else:
+                ## mu -> e with matching charge. Also allow pi -> e, in case
+                ## the very short muon in between wasn't saved
+                michel[i] = pdg[i] * pdg[p] in (11 * 13, -11 * 211)
+
+    mid = 0.5 * (seg["p0"] + seg["p1"])
+    use = (seg["contrib"] >= 0) & np.all((mid >= box_lo) & (mid < box_hi), axis=1)
+    ids, p0, p1 = seg["contrib"][use], seg["p0"][use], seg["p1"][use]
+    own = owner[ids]
+    edep = np.bincount(own, weights=seg["E"][use], minlength=n)
+
+    ## Furthest deposit from each trajectory's own start point
+    extent = np.zeros(n)
+    for pts in (p0, p1):
+        np.maximum.at(extent, ids, np.linalg.norm(pts - start[ids], axis=1))
+
+    ## Neutrals are located by their first deposit anywhere, everything else by its start
+    position = start.copy()
+    valid = seg["contrib"] >= 0
+    order = np.argsort(seg["t0"][valid], kind="stable")
+    first_ids, first = np.unique(owner[seg["contrib"][valid]][order], return_index=True)
+    neutral = np.isin(np.abs(pdg[first_ids]), list(NEUTRAL_PDGS))
+    position[first_ids[neutral]] = seg["p0"][valid][order][first[neutral]]
+    
+    objects = []
+    for i in np.flatnonzero(edep > 0):
+        if np.any((position[i] < box_lo) | (position[i] > box_hi)): continue
+        visible = extent[i] >= min_track if is_track(pdg[i]) else edep[i] >= min_shower
+
+        ## A photon converting after a gap starts its own vertex. Adding n keeps its
+        ## ID separate from the vertex where the photon was produced
+        if np.linalg.norm(position[i] - start[i]) > min_gap:
+            vertex, vertex_pos = n + i, position[i]
+        elif cluster[i] >= 0:
+            vertex, vertex_pos = cluster[i], start[cluster[i]]
+        else:
+            vertex, vertex_pos = -1, position[i]
+            
+        objects.append({"chain": int(chain[i]), "edep": edep[i], "position": position[i],
+                        "visible": bool(visible), "michel": bool(michel[i]),
+                        "cluster": int(vertex), "vertex_pos": vertex_pos})
+    return objects
+
+## Returns (visible, visible and detached) for a primary particle
+def primary_visibility(particle, objects, visible_primary_ids, min_gap=20.0):
+    tid, pdg = int(particle.GetTrackId()), int(particle.GetPDGCode())
+    if is_track(pdg) or abs(pdg) == 11: return tid in visible_primary_ids, False
+    mine = [o for o in objects if o["visible"] and o["chain"] == tid]
+    visible = len(mine) >= (2 if pdg == 111 else 1)
+    return visible, visible and any(np.linalg.norm(o["position"]) > min_gap for o in mine)
+
+## List attached and detached secondary vertices, with position and energy
+def find_secondary_vertices(objects, min_gap=20.0, merge=5.0):
+    attached, detached = [], {}
+    for o in sorted(objects, key=lambda o: -o["edep"]):
+        if o["michel"]: continue
+
+        ## Detached: sum everything connected to the same vertex
+        if o["cluster"] >= 0:
+            v = detached.setdefault(o["cluster"], {"position": o["vertex_pos"],
+                                                   "edep": 0.0, "detached": True})
+            v["edep"] += o["edep"]
+            continue
+
+        ## Attached: group by position, ignoring the primary vertex
+        if np.linalg.norm(o["position"]) <= min_gap: continue
+        for v in attached:
+            if np.linalg.norm(o["position"] - v["position"]) <= merge:
+                v["edep"] += o["edep"]
+                break
+        else:
+            attached.append({"position": o["position"], "edep": o["edep"], "detached": False})
+    return attached + list(detached.values())
+
+## Count them above each energy threshold [MeV]
+def count_secondary_vertices(vertices, thresholds=(20, 50, 100)):
+    return {(name, thr): sum(v["detached"] == det and v["edep"] >= thr for v in vertices)
+            for name, det in (("att", False), ("det", True)) for thr in thresholds}
 
 def make_images(infilelist,
                 output_file_name,
@@ -663,6 +854,9 @@ def make_images(infilelist,
     ## Loop over events
     nevts  = edep_tree.GetEntries()
     for evt in range(nevts):
+
+        if evt > 1000: break
+        
         if evt % 100 == 0 and evt != 0:
             print(f"Processed {evt}/{nevts}")
 
@@ -682,16 +876,18 @@ def make_images(infilelist,
             nnc += 1
             continue
 
-        ## Make a vectorized version of the G4 segments, and flag up special groups
+        ## Make a vectorized version of the G4 segments
         segments = extract_segments(event)
-        excluded = get_excluded_masks(event)
-        flag_segments(segments, excluded)
 
         ## Check if the muon exits
         if not exiting_muon(segments, out_lep.GetTrackId(), bbox, exit_downstream):
             nmuonfail += 1
             continue
 
+        ## Flag up special groups
+        excluded = get_excluded_masks(event)
+        flag_segments(segments, excluded)
+        
         ## Check if the hadrons are contained
         if hadron_cont and not hadron_contained_cut(segments, out_lep.GetTrackId(), bbox):
             nhadfail += 1
@@ -701,25 +897,24 @@ def make_images(infilelist,
         vertex = event.Primaries[0]
         vertex_particles = list(vertex.Particles)
 
-        ## Check that the first outgoing particle is indeed a muon...
-        if abs(int(vertex_particles[0].GetPDGCode())) != 13:
-            raise RuntimeError("Expected first vertex particle to be the outgoing muon")
-
         ## Skip the muon
         vertex_particles = vertex_particles[1:]
-        
-        pdg_list_truth = [int(particle.GetPDGCode()) for particle in vertex_particles]
 
+        ## Get the true particle info
+        pdg_list_truth = [int(particle.GetPDGCode()) for particle in vertex_particles]
+        check_unrecognized_pdgs(pdg_list_truth)
         particle_truth = get_particle_counts(pdg_list_truth)
 
         ## Get info for visible labels
         deposition_features = get_deposition_features(segments)
 
-        visible_pdg_list = [
-            p.GetPDGCode()
-            for p in vertex_particles
-            if int(p.GetTrackId()) in deposition_features["visible_primary_ids"]
-        ]
+        objects = find_objects(event, segments, bbox[0], bbox[1])
+        visible_pdg_list, detached_pdg_list = [], []
+        for p in vertex_particles:
+            visible, detached = primary_visibility(p, objects, deposition_features["visible_primary_ids"])
+            if visible: visible_pdg_list.append(int(p.GetPDGCode()))
+            if detached: detached_pdg_list.append(int(p.GetPDGCode()))
+        
         particle_visible = get_particle_counts(visible_pdg_list)
 
         event_labels = get_event_features(vertex,
@@ -727,6 +922,19 @@ def make_images(infilelist,
                                           particle_truth,
                                           particle_visible,
                                           deposition_features)
+
+        ## Deal with secondary objects
+        detached_counts = get_particle_counts(detached_pdg_list)
+        event_labels["ndet_lambda0"] = detached_counts["nlambda0"]
+        event_labels["ndet_k0"] = detached_counts["nka0"]
+        event_labels["ndet_pi0"] = detached_counts["npi0"]
+
+        vertices = [v for v in find_secondary_vertices(objects)
+            if np.all((v["position"] >= bbox[0]) & (v["position"] <= bbox[1]))]
+        for (name, thr), count in count_secondary_vertices(vertices).items():
+            event_labels[f"nvtx_{name}_{thr}mev"] = count
+
+        event_labels["nmichel"] = sum(o["michel"] and o["visible"] for o in objects)
         
         ## Get voxelised 3D hits, already clipped to the image volume
         coords_3d, values_3d = get_3D_image_from_event(segments, origin, voxel_size, img_lo, img_hi)
@@ -784,12 +992,24 @@ def make_images(infilelist,
 
         ## Optionally dump out some files to have a look at
         if make_plots:
-            os.makedirs("plots", exist_ok=True)   # needs import os
+            os.makedirs("plots", exist_ok=True)
             lo = bbox_pixel[0] + offset + output_half_size
             size = bbox_pixel[1] - bbox_pixel[0]
-            save_projection(this_xz, (lo[2], lo[0]), (size[2], size[0]), 'Z', 'X', f"plots/image_{evt}_xz.png")
-            save_projection(this_xy, (lo[1], lo[0]), (size[1], size[0]), 'Y', 'X', f"plots/image_{evt}_xy.png")
+            text = format_labels(evt, event_labels, particle_truth, particle_visible)
 
+            ## Convert mm to pixels (imshow puts pixel centres at whole numbers)
+            def to_pixels(positions):
+                pos = np.array(positions, dtype=np.float64).reshape(-1, 3)
+                return (pos - origin) / voxel_size + offset + output_half_size - 0.5
+            
+            shown = [v for v in vertices if v["edep"] >= 20]
+            markers = [
+                ("Attached", "*", "white", to_pixels([v["position"] for v in shown if not v["detached"]])),
+                ("Detached", "*", "magenta", to_pixels([v["position"] for v in shown if v["detached"]])),
+                ("Michel", "o", "cyan", to_pixels([o["position"] for o in objects if o["michel"] and o["visible"]])),
+            ]
+            save_event_plot(this_xz, this_xy, lo, size, text, markers, f"plots/image_{evt}.png")
+            
     ## Write the images to an hdf5 file
     with h5py.File(output_file_name, 'w', libver='latest') as fout:
         N = len(event_data_list)
@@ -803,6 +1023,9 @@ def make_images(infilelist,
         fout.attrs['shape_xz'] = np.array((output_full_size[0], output_full_size[2]), dtype=np.uint16)
         fout.attrs['shape_xy'] = np.array((output_full_size[0], output_full_size[1]), dtype=np.uint16)
 
+        ## Box used for containment and labels, in saved image pixels [lo, hi)
+        fout.attrs['label_box'] = (bbox_pixel + offset + output_half_size).astype(np.int32)
+        
         xyz_data, xyz_coords = [], []
         xz_data, xz_row, xz_col = [], [], []
         xy_data, xy_row, xy_col = [], [], []
