@@ -51,6 +51,19 @@ EVENT_LABEL_DTYPE = np.dtype([
     ("edep_10mm",     np.float32),
     ("edep_20mm",     np.float32),
     ("edep_50mm",     np.float32),
+
+    ## New and should be version controlled...
+    ("ndet_lambda0", np.int16),
+    ("ndet_k0", np.int16),
+    ("ndet_pi0", np.int16),
+    ("nvtx_att_20mev", np.int16),
+    ("nvtx_att_50mev", np.int16),
+    ("nvtx_att_100mev", np.int16),
+    ("nvtx_det_20mev", np.int16),
+    ("nvtx_det_50mev", np.int16),
+    ("nvtx_det_100mev", np.int16),
+    ("nmichel", np.int16),
+    
 ])
 
 class Topology(Enum):
