@@ -1,4 +1,5 @@
 import sys
+import os
 import ROOT
 from glob import glob
 import h5py
@@ -6,12 +7,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib import cm
 from scipy.sparse import coo_matrix
-from collections import defaultdict
 import json
-from larch.datasets.nularbox.truth_labels import PARTICLE_STACK_DTYPE, EVENT_LABEL_DTYPE, CCTopology, Topology, Mode
 import argparse
 import matplotlib.patches as patches
 from collections import Counter
+
+from larch.datasets.nularbox.truth_labels import PARTICLE_STACK_DTYPE, EVENT_LABEL_DTYPE, CCTopology, Topology, Mode
+
 
 ## TODO: look at more "event shape" variables --> probably only interesting for 3D
 ## TODO: Do the k0L decay in the detector?
@@ -20,12 +22,88 @@ from collections import Counter
 ## This is not something to be taken lightly as it will dump out an image for every event...
 make_plots = False
 
-def position_to_numpy(position):
-    return np.array(
-        [position.X(), position.Y(), position.Z()],
-        dtype=np.float64,
-    )
+## Extract event segments into numpy arrays to vectorize the loops
+def extract_segments(event):
+    p0, p1, E, contrib, prim = [], [], [], [], []
 
+    ## Loop over detectoe segments
+    ## seg[0] is the detector volume (named according to the gdml file tag)
+    ## seg[1] is an array of segments in the volume
+    for _, segs in event.SegmentDetectors:
+        for s in segs:
+
+            ## Only care about segments which deposit energy
+            e = float(s.GetEnergyDeposit())
+            if e <= 0.0: continue
+
+            ## Keep basic info about the event
+            a, b = s.GetStart(), s.GetStop()
+            p0.append((a.X(), a.Y(), a.Z(), a.T()))
+            p1.append((b.X(), b.Y(), b.Z(), b.T()))
+            E.append(e)
+
+            ## Get the truth trajectory ID that is the primary contributor to this segment
+            ## (Multiple particles can deposit energy at the same point in space, hence the ambiguity)
+            c = s.GetContributors()
+            contrib.append(int(c[0]) if len(c) else -1)            
+            prim.append(int(s.GetPrimaryId()))
+
+    ## Collapse the position arrays to be more sensible
+    p0 = np.asarray(p0, np.float64).reshape(-1, 4)
+    p1 = np.asarray(p1, np.float64).reshape(-1, 4)
+    return {
+        "p0": p0[:, :3].copy(), "p1": p1[:, :3].copy(),
+        "t0": p0[:, 3].copy(),  "t1": p1[:, 3].copy(),
+        "E": np.asarray(E, np.float64),
+        "contrib": np.asarray(contrib, np.int64),
+        "prim": np.asarray(prim, np.int64),
+    }
+
+## Return a dictionary of masks which attribute segments to trajectories
+## based on their primary contributor
+def get_excluded_masks(event, low_energy_cut=10.0, use_kinetic=True):
+    trajs = event.Trajectories
+    n = len(trajs)
+    neutron = np.zeros(n, bool)
+    k0l = np.zeros(n, bool)
+    lowe = np.zeros(n, bool)
+    for i, traj in enumerate(trajs):
+        if int(traj.GetTrackId()) != i:
+            raise RuntimeError(f"TrackId {traj.GetTrackId()} != index {i}")
+        parent = int(traj.GetParentId())
+        if parent >= i:
+            raise RuntimeError(f"Parent {parent} does not precede child {i}")
+        pdg = int(traj.GetPDGCode())
+        mom = traj.GetInitialMomentum()
+
+        ## Is this trajectory a child?
+        inherit = parent >= 0
+        
+        ## Neutrons and descendents
+        neutron[i] = abs(pdg) == 2112 or (inherit and neutron[parent])
+
+        ## Same treatment for k0ls
+        k0l[i] = pdg == 130 or (inherit and k0l[parent])
+
+        ## Remove very low energy fluff
+        energy = (mom.E() - mom.M()) if use_kinetic else mom.E()
+        lowe[i] = energy < low_energy_cut
+    return {"neutron": neutron, "k0l": k0l, "lowe": lowe,
+            "all": neutron | k0l | lowe}
+
+## Apply trajectory based masks to the segments
+def flag_segments(seg, masks):
+    c = seg["contrib"]
+    n_traj = len(masks["all"])
+    if np.any(c >= n_traj):
+        raise RuntimeError("Segment contributor ID beyond trajectory list")
+    valid = c >= 0
+    for key, m in masks.items():
+        f = np.zeros(len(c), bool)
+        f[valid] = m[c[valid]]
+        seg["excl_" + key] = f
+
+        
 def get_mode(code):
 
     is_cc = "[CC]" in code
@@ -266,350 +344,255 @@ def get_event_features(vertex,
     
     return event_labels
 
-def get_excluded_ids(event,
-                     low_energy_cut=10.0):
 
-    neutron_lineage = set()
-    k0l_lineage = set()
-    lowe_lineage = set()
+## Check whether: the muon exits the volume of interest, and (optionally) whether it exits downstream (+z)
+def exiting_muon(seg, muon_id, bbox, downstream=False):
+    lo, hi = bbox
 
-    for traj in event.Trajectories:
-        track_id = int(traj.GetTrackId())
-        parent_id = int(traj.GetParentId())
-        pdg = int(traj.GetPDGCode())
+    ## Get a segments which come from the provided muon ID
+    sel = np.flatnonzero(seg["contrib"] == muon_id)
+    if sel.size == 0: return False
+    sel = sel[np.argsort(seg["t0"][sel], kind="stable")]
+    p0, p1 = seg["p0"][sel], seg["p1"][sel]
 
-        ## Neutrons and descendents
-        if abs(pdg) == 2112 or parent_id in neutron_lineage:
-            neutron_lineage .add(track_id)
+    ## if none of the segments start or end outside, the muon didn't leave the box
+    outside = np.any((p1 < lo) | (p1 > hi), axis=1)
+    if not outside.any(): return False
 
-        ## Same treatment for K0L
-        if pdg == 130 or parent_id in k0l_lineage:
-            k0l_lineage .add(track_id)
+    ## If exiting downstream isn't required, already done
+    if not downstream: return True
 
-        ## Remove very low energy fluff
-        energy =  traj.GetInitialMomentum().E()
-        if energy < low_energy_cut or parent_id in lowe_lineage:
-            lowe_lineage .add(track_id)
+    ## First segment whose stop point leaves the box
+    a, b = p0[np.argmax(outside)], p1[np.argmax(outside)]
 
-    return {
-        "all": (neutron_lineage | k0l_lineage | lowe_lineage),
-        "neutron": neutron_lineage,
-        "k0l": k0l_lineage,
-        "lowe": lowe_lineage,
-    }
+    ## Check whether the muon exited through a side or upstream face and ended upstream of the downstream face
+    if b[2] <= hi[2]: return False
 
-def muon_exits_downstream(point, bbox):
-
-    px = point[0]
-    py = point[1]
-    pz = point[2]
-
-    ## Shortcut negative z values
-    if pz <= bbox[1][2]: return False
-    
-    t = bbox[1][2] / pz
-    x_hit = px * t
-    y_hit = py * t
-    return bbox[0][0] <= x_hit <= bbox[1][0] and bbox[0][1] <= y_hit <= bbox[1][1]
-
-## Check whether:
-## - The muon exits the volume of interest
-## - (Optionally) the muon exits downstream, aka in the +z direction
-def exiting_muon(event, muon_id, bbox, downstream=False):
-
-    ## Loop over detector segments
-    for seg in event.SegmentDetectors:
-        nChunks = len(seg[1])
-        for n in range(nChunks):
-            
-            ## Get the primary id that is associated with this segment
-            key_contrib = seg[1][n].GetContributors()[0]
-
-            ## Only consider contributions that can be tracked back to the primary muon
-            if key_contrib != muon_id: continue
-
-            pos = seg[1][n].GetStop()
-
-            ## If it exits out of z, treat in a special way
-            if pos[2] > bbox[1][2] or pos[2] < bbox[0][2]:
-
-                ## If we require a downstream muon, check
-                if downstream: return muon_exits_downstream(pos, bbox)
-                else: return True
-
-            ## If not, consider x and y
-            if pos[0] > bbox[1][0] or pos[0] < bbox[0][0]:
-                if downstream: return False
-                else: return True
-            if pos[1] > bbox[1][1] or pos[1] < bbox[0][1]:
-                if downstream: return False
-                else: return True
-
-    return False
+    ## Check that the segment point outside the box intersects with the face
+    dz = b[2] - a[2]
+    t = np.clip((hi[2] - a[2]) / dz, 0.0, 1.0) if dz > 0 else 0.0
+    x, y = a[:2] + t * (b[:2] - a[:2])
+    return lo[0] <= x <= hi[0] and lo[1] <= y <= hi[1]
 
 
-## This is designed to select a set of events in which:
-## - No other activity escapes the volume of interest except for neutrons or low energy junk, or neutrinos
-## - Where the volume of interest can be a defined cube of voxels
-def hadron_contained_cut(event, excluded, bbox):
-    
-    ## Get the primary lepton (assumes a well ordered stack)
-    out_lep = event.Primaries[0].Particles[0]
-    
-    ## Get all neutrons and neutron descendents in the event
-    neutron_ids = excluded["neutron"]
-    
-    ## Get a list of low energy truth trajectories (may be quite long)
-    low_energy_ids = excluded["lowe"]
+## Check whether all hadronic activity is within the box
+## (excluding neutrons, k0Ls, low energy junk or extra neutrinos)
+def hadron_contained_cut(seg, muon_id, bbox):
 
-    ## Get a list of k0l daughters
-    k0l_ids = excluded["k0l"]
-    
-    ## Loop over detector segments
-    for seg in event.SegmentDetectors:        
-        ## seg[0] is the detector volume (named according to the gdml file tag)
-        ## seg[1] is an array of segments in the volume
-        
-        ## Loop over the segments in the volume
-        nChunks = len(seg[1])
-        for n in range(nChunks):
-            
-            ## Get the truth trajectory ID that is the primary contributor to this segment
-            ## (Multiple particles can deposit energy at the same point in space, hence the ambiguity)
-            key_contrib = seg[1][n].GetContributors()[0]
-            par_contrib = seg[1][n].GetPrimaryId()
+    ## Corners of the box of interest
+    lo, hi = bbox
 
-            ## Take primary muon out
-            if par_contrib == out_lep.GetTrackId(): continue
-            
-            ## Did this segment come (mostly) from a neutron or a descendant from a neutron?
-            if key_contrib in neutron_ids: continue
+    ## Ignore any primary segments from the muon and any which have been flagged to be ignored
+    keep = (seg["prim"] != muon_id) & ~seg["excl_all"]
 
-            ## Also ignore k0L for this
-            if key_contrib in k0l_ids: continue
-            
-            ## Skip anything which is very low energy (delta rays often escape the volume and distort the containment numbers)
-            if key_contrib in low_energy_ids: continue
-            
-            ## See if this is outside my bounding box
-            pos = seg[1][n].GetStop()
-            if np.any(pos.Vect() < bbox[0]) or np.any(pos.Vect() > bbox[1]): return False
-
-            ## Just be really sure...
-            pos = seg[1][n].GetStart()
-            if np.any(pos.Vect() < bbox[0]) or np.any(pos.Vect() > bbox[1]):
-                print("Removed hadron that started outside my bounding box")
-                return False
-            
-    ## If we got here, it's good!
+    ## Check for any remaining segment start/stop points output the box
+    for key in ("p1", "p0"):
+        pts = seg[key][keep]
+        if np.any((pts < lo) | (pts > hi)):
+            return False
     return True
 
 
 ## Energy deposited within a spherical volume (for vertex activity)
 ## Defaults to assuming the vertex is always centered on (0,0,0)
-def segment_fraction_inside_sphere(p0, p1, radius, center=[0,0,0]):
-
-    p0 = np.asarray(p0, dtype=np.float64)
-    p1 = np.asarray(p1, dtype=np.float64)
-    center = np.asarray(center, dtype=np.float64)
-
-    d = p1 - p0
-    q = p0 - center
-
-    a = np.dot(d, d)
-
-    # Zero-length segment
-    if a <= 0.0: return float(np.dot(q, q) <= radius * radius)
-
-    b = 2.0 * np.dot(q, d)
-    c = np.dot(q, q) - radius * radius
-
-    discriminant = b * b - 4.0 * a * c
-
-    if discriminant < 0.0:
-        # No boundary crossing. The segment is either wholly inside
-        # or wholly outside.
-        midpoint = 0.5 * (p0 + p1)
-        return float(
-            np.dot(midpoint - center, midpoint - center)
-            <= radius * radius
-        )
-
-    sqrt_discriminant = np.sqrt(max(discriminant, 0.0))
-
-    t0 = (-b - sqrt_discriminant) / (2.0 * a)
-    t1 = (-b + sqrt_discriminant) / (2.0 * a)
-
-    if t0 > t1:
-        t0, t1 = t1, t0
-
-    # The part inside the sphere lies between the two roots.
-    t_enter = max(0.0, t0)
-    t_exit = min(1.0, t1)
-
-    return max(0.0, t_exit - t_enter)
+def sphere_fraction(p0, p1, r, c=np.zeros(3)):
+    d, q = p1 - p0, p0 - c
+    a = np.einsum("ij,ij->i", d, d)
+    b = 2.0 * np.einsum("ij,ij->i", q, d)
+    cc = np.einsum("ij,ij->i", q, q) - r * r
+    disc = b * b - 4.0 * a * cc
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = np.sqrt(np.maximum(disc, 0.0))
+        t0, t1 = (-b - s) / (2 * a), (-b + s) / (2 * a)
+        frac = np.clip(np.minimum(t1, 1.0) - np.maximum(t0, 0.0), 0.0, 1.0)
+        frac = np.where(disc < 0, 0.0, frac)
+    return np.where(a <= 0, (cc <= 0).astype(float), frac)
 
 
-def get_deposition_features(event,
-                            excluded,
+## Calculates the deposited energy n vertex-centered spheres
+## and the set of primary ids which escape each
+def get_deposition_features(seg,
                             vertex_radii=(5.0, 10.0, 20.0, 50.0),
                             visible_radius=20.0,
                             visible_min_edep=0.1,
-                            vertex_position=(0,0,0)):
-    """
-    Calculate:
-      * total deposited energy inside each vertex-centered sphere;
-      * energy deposited outside visible_radius by each primary ID;
-      * the set of primary IDs satisfying the visibility requirement.
+                            vertex_position=(0, 0, 0)):
+    c = np.asarray(vertex_position, np.float64)
+    p0, p1, E = seg["p0"], seg["p1"], seg["E"]
 
-    GetPrimaryId() attributes descendant deposits to their original primary.
+    edep_inside = {float(r): float(np.sum(E * sphere_fraction(p0, p1, float(r), c)))
+                   for r in vertex_radii}
 
-    Energies are returned in the units of TG4HitSegment::GetEnergyDeposit(),
-    normally MeV.
-    """
-    vertex_position = np.asarray(vertex_position, dtype=np.float64)
-    vertex_radii = tuple(float(r) for r in vertex_radii)
-
-    edep_inside = {radius: 0.0 for radius in vertex_radii}
-    primary_edep_outside = defaultdict(float)
-
-    ## Vertices to ignore
-    excluded_ids = excluded["all"]
-
-    for detector_name, segments in event.SegmentDetectors:
-        for segment in segments:
-            
-            energy = float(segment.GetEnergyDeposit())
-            if energy <= 0.0: continue
-
-            p0 = position_to_numpy(segment.GetStart())
-            p1 = position_to_numpy(segment.GetStop())
-
-            ## Keep track of energy inside each vertex box (sphere) independent of contributor
-            for radius in vertex_radii:
-                fraction_inside = segment_fraction_inside_sphere(p0, p1, radius, vertex_position)
-                edep_inside[radius] += energy * fraction_inside
-
-            ## What produced this segment
-            contributors = segment.GetContributors()
-            if len(contributors) == 0: continue
-            contributor_id = contributors[0]
-
-            ## If this is in the ignore list... ignore
-            if contributor_id in excluded_ids: continue
-
-            ## What primary produced this?
-            primary_id = segment.GetPrimaryId()
-
-            fraction_inside = segment_fraction_inside_sphere(p0, p1, visible_radius, vertex_position)
-            fraction_outside = max(0.0, 1.0 - fraction_inside)
-
-            primary_edep_outside[primary_id] += (energy * fraction_outside)
-
-    visible_primary_ids = {
-        primary_id
-        for primary_id, energy in primary_edep_outside.items()
-        if energy > visible_min_edep
-    }
+    keep = (seg["contrib"] >= 0) & ~seg["excl_all"]
+    frac_out = 1.0 - sphere_fraction(p0[keep], p1[keep], visible_radius, c)
+    ids, inv = np.unique(seg["prim"][keep], return_inverse=True)
+    sums = np.bincount(inv.ravel(), weights=E[keep] * frac_out, minlength=len(ids))
 
     return {
         "edep_inside": edep_inside,
-        "primary_edep_outside": dict(primary_edep_outside),
-        "visible_primary_ids": visible_primary_ids,
+        "primary_edep_outside": dict(zip(ids.tolist(), sums.tolist())),
+        "visible_primary_ids": set(ids[sums > visible_min_edep].tolist()),
     }
 
+## Clip all segments outside the box of interest
+def clip_to_box(p0, p1, E, lo, hi):
+    d = p1 - p0
+    t0, t1 = np.zeros(len(p0)), np.ones(len(p0))
+    for ax in range(3):
+        par = d[:, ax] == 0
+        inside = (p0[:, ax] >= lo[ax]) & (p0[:, ax] <= hi[ax])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ta = (lo[ax] - p0[:, ax]) / d[:, ax]
+            tb = (hi[ax] - p0[:, ax]) / d[:, ax]
+        tmin = np.where(par, np.where(inside, -np.inf, np.inf), np.minimum(ta, tb))
+        tmax = np.where(par, np.where(inside, np.inf, -np.inf), np.maximum(ta, tb))
+        t0, t1 = np.maximum(t0, tmin), np.minimum(t1, tmax)
 
-## How do we deal with events where nothing happens...?
-def get_3D_image_from_event(event, origin, voxel_size):
-    
-    ## This is accumulating all of the contributions
-    acc = defaultdict(float)
-    
-    ## Loop over the detector volumes
-    ## Note that for the simple geometry this is length 1.
-    for seg in event.SegmentDetectors:
-        
-        ## Loop over the segments in that volume
-        nChunks = len(seg[1])
-        for n in range(nChunks):
+    ## Only drop segments once all three axes have been checked
+    keep = t1 > t0
+    t0, t1 = t0[keep], t1[keep]
+    dk = d[keep]
+    return p0[keep] + t0[:, None] * dk, p0[keep] + t1[:, None] * dk, E[keep] * (t1 - t0)
 
-            ## Get the start point, end point and deposited energy
-            p0_tlv = seg[1][n].GetStart()
-            p1_tlv = seg[1][n].GetStop()
-            E      = seg[1][n].GetEnergyDeposit()
-            
-            p0 = position_to_numpy(p0_tlv)
-            p1 = position_to_numpy(p1_tlv)
-            delta = p1 - p0
-            length = np.linalg.norm(delta)
-            
-            ## Deal with fringe cases that the length is 0
-            if length == 0:
-                print("Found a zero-length segment")
-                ix, iy, iz = np.floor((p0 - origin) / voxel_size).astype(int)
-                acc[(ix, iy, iz)] += E
-                continue
+def dda(p0, p1, E, origin, vs, out_idx, out_val):
+    """
+    Split each segment's energy between the voxels it passes through.
 
-            ## Find the step direction along each axis
-            step = np.sign(delta).astype(int)
+    p0, p1  : (N, 3) segment start and end points [mm]
+    E       : (N,) segment energies
+    origin  : (3,) position of the lower corner of voxel (0, 0, 0) [mm]
+    vs      : (3,) voxel size [mm]
+    out_idx : (cap, 3) output buffer, filled with voxel indices
+    out_val : (cap,) output buffer, filled with energies
 
-            ## Distance to cross one voxel along each axis
-            t_delta = np.empty(3, dtype=np.float64)
+    Returns the number of entries filled, or -1 if the buffers are too small.
+    A voxel can appear more than once; the caller sums the duplicates.
+    """
+    ## next free slot in the output buffers
+    n = 0                       
+    cap = out_idx.shape[0]
 
-            ## Distance to the first voxel boundary along each axis
-            t_max = np.empty(3, dtype=np.float64)
+    for s in range(p0.shape[0]):
+        d = p1[s] - p0[s]
 
-            ## Find start and final voxel indices
-            voxel = np.floor((p0 - origin) / voxel_size).astype(int)
-            voxel_end = np.floor((p1 - origin) / voxel_size).astype(int)
+        ## Voxel containing the start point
+        voxel = np.floor((p0[s] - origin) / vs).astype(np.int64)
 
-            ## Figure out t_delta and t_max
-            for i, d in enumerate(delta):
-                if d != 0:
-                    ## Find the next voxel boundary along axis i
-                    if step[i] > 0:
-                        next_boundary = (voxel[i] + 1) * voxel_size[i] + origin[i]
-                    else:
-                        next_boundary = voxel[i] * voxel_size[i] + origin[i]
-                    t_max[i] = (next_boundary - p0[i]) / d
-                    t_delta[i] = voxel_size[i] / abs(d)
-                else:
-                    ## If parallel to an axis, it will never cross a boundary
-                    t_max[i] = np.inf
-                    t_delta[i] = np.inf
+        ## Zero-length segment: all of the energy goes in one voxel
+        if (d * d).sum() == 0.0:
+            if n >= cap: return -1
+            out_idx[n] = voxel
+            out_val[n] = E[s]
+            n += 1
+            continue
 
-            ## Start of segment
-            t = 0.0
-            while t < 1.0:
-                ## The next value at which a boundary is crossed
-                t_next = min(min(t_max), 1.0)
-                ## Length of segment inside the current voxel
-                l_voxel = (t_next - t) * length
-                ## Add fraction of charge to the accumulator 
-                acc[tuple(voxel)] += E * (l_voxel / length)
+        ## Direction to move in voxel index along each axis: -1, 0 or +1
+        step = np.sign(d).astype(np.int64)
 
-                ## Check for edge case if this is the last voxel:
-                if t_next >= 1.0 or np.all(voxel==voxel_end): break
-                
-                # Step along all axes with a crossing at t_next
-                axes = np.where(np.abs(t_max - t_next) < 1E-10)[0]
-                for axis in axes:
-                    voxel[axis] += step[axis]
-                    t_max[axis] += t_delta[axis]
-                t = t_next
+        ## t_next[i]: value of t at which we next cross a boundary on axis i
+        ## t_step[i]: change in t needed to cross one whole voxel on axis i
+        ## Both stay infinite if the segment doesn't move along that axis
+        t_next = np.full(3, np.inf)
+        t_step = np.full(3, np.inf)
 
-    ## Prepare for COO coordinates
-    coords = np.array(list(acc.keys()), dtype=np.int32)
-    values = np.array(list(acc.values()), dtype=np.float32)
+        for i in range(3):
+            if d[i] != 0.0:
+                ## Moving up, we first hit the voxel's upper face (index + 1)
+                ## Moving down, we first hit its lower face (index)
+                face = voxel[i] + (1 if step[i] > 0 else 0)
+                boundary = origin[i] + face * vs[i]
 
-    ## Add protection against 0 and 1 hit events...
-    if coords.size == 0:
-        coords = coords.reshape(0, 3)
-        values = values.reshape(0)
-    else:
-        coords = coords.reshape(-1, 3)
+                t_next[i] = (boundary - p0[s, i]) / d[i]
+                t_step[i] = vs[i] / abs(d[i])
 
-    return coords, values
+        ## Walk along the segment, one voxel at a time
+        t = 0.0
+        while True:
+            ## We leave this voxel at the nearest boundary on any axis,
+            ## or stop at the end of the segment if that comes first
+            t_exit = min(t_next.min(), 1.0)
+
+            ## (t_exit - t) is the fraction of the segment in this voxel
+            ## Skip zero fractions, e.g. when starting exactly on a face
+            if t_exit > t:
+                if n >= cap: return -1
+                out_idx[n] = voxel
+                out_val[n] = E[s] * (t_exit - t)
+                n += 1
+
+            ## Reached the end of the segment
+            if t_exit >= 1.0: break
+
+            ## Move to the next voxel. Crossing an edge or corner means
+            ## hitting several boundaries at once, so check every axis
+            for i in range(3):
+                if abs(t_next[i] - t_exit) < 1e-10:
+                    voxel[i] += step[i]
+                    t_next[i] += t_step[i]
+
+            t = t_exit
+
+    return n
+
+def get_3D_image_from_event(seg, origin, voxel_size, img_lo, img_hi):
+    """
+    Turn an event's segments into a sparse 3D image.
+
+    seg            : segment dict from extract_segments
+    origin         : (3,) position of the lower corner of voxel (0, 0, 0) [mm]
+    voxel_size     : (3,) voxel size [mm]
+    img_lo, img_hi : (3,) lower and upper corners of the image [mm]
+
+    Returns:
+    coords : (M, 3) voxel indices, one row per hit voxel
+    values : (M,) total energy in each of those voxels
+
+    Indices are relative to origin, so they can be negative. The event loop
+    shifts them to start at 0.
+    """
+
+    ## Cut away any part of a segment outside the image, scaling its energy
+    ## by the fraction kept. Segments entirely outside are dropped.
+    p0, p1, E = clip_to_box(seg["p0"], seg["p1"], seg["E"], img_lo, img_hi)
+
+    ## For empty images return empty arrays with the correct shapes
+    if E.size == 0:
+        return np.zeros((0, 3), np.int32), np.zeros(0, np.float32)
+
+    ## Split each segment into voxels
+    n_per_segment = np.ceil(np.abs(p1 - p0) / voxel_size).sum(axis=1) + 4
+    nmax = int(n_per_segment.sum())
+
+    ## np.empty doesn't initialise the values, so only the first n are valid
+    idx = np.empty((nmax, 3), np.int64)
+    val = np.empty(nmax, np.float64)
+
+    n = dda(p0, p1, E, origin, voxel_size, idx, val)
+    if n < 0:
+        raise RuntimeError("Voxel buffer overflow in dda")
+
+    ## Combine voxels which hit the same voxel
+    ##    keys : each distinct voxel, listed once
+    ##    inv  : for each dda entry, the row of keys it belongs to
+    keys, inv = np.unique(idx[:n], axis=0, return_inverse=True)
+
+    ## Sum the energies of all entries belonging to the same row of keys.
+    ## ravel() is needed because some numpy versions return a 2D inv
+    vals = np.bincount(inv.ravel(), weights=val[:n], minlength=len(keys))
+
+    return keys.astype(np.int32), vals.astype(np.float32)
+
+def save_projection(image, lo, size, xlabel, ylabel, path):
+    cmap = cm.turbo.copy()
+    cmap.set_under("#F0F0F0")
+    plt.figure(figsize=(7, 7))
+    plt.imshow(image.toarray(), origin='lower', vmin=1e-6, cmap=cmap)
+    plt.gca().add_patch(patches.Rectangle(lo, *size, linewidth=1, edgecolor='red',
+                                          facecolor='none', linestyle='dashed'))
+    plt.xlabel(xlabel)
+    plt.ylabel(ylabel)
+    plt.tight_layout()
+    plt.savefig(path)
+    plt.close()
 
 
 def make_images(infilelist,
@@ -626,7 +609,6 @@ def make_images(infilelist,
     output_full_size = np.array([image_size, image_size, image_size])
     output_half_size = output_full_size//2
     offset = np.array(offset)
-
     
     ## Uniform and small pixel pitch
     ## Uses mm, the default output unit for edep-sim
@@ -646,6 +628,10 @@ def make_images(infilelist,
     
     bbox = np.array([(-bbox_size - bbox_offset) * voxel_size + origin,
                      (bbox_size - bbox_offset) * voxel_size + origin])
+
+    img_lo = origin + (-output_half_size - offset) * voxel_size
+    img_hi = origin + ( output_half_size - offset) * voxel_size
+    
     bbox_pixel = np.array([-bbox_size - bbox_offset,
                            bbox_size - bbox_offset])
     
@@ -654,7 +640,9 @@ def make_images(infilelist,
     groo_tree = ROOT.TChain("DetSimPassThru/gRooTracker")
 
     ## Allow for escaped wildcards in the input...
-    for f in glob(infilelist):
+    files = sorted(glob(infilelist))
+    if not files: raise FileNotFoundError(f"No files match {infilelist}")
+    for f in files:
         edep_tree.Add(f)
         groo_tree.Add(f)
 
@@ -670,15 +658,21 @@ def make_images(infilelist,
     nhadfail  = 0
     nminhits  = 0
     nselected = 0
+    nempty    = 0
     
     ## Loop over events
     nevts  = edep_tree.GetEntries()
     for evt in range(nevts):
+        if evt % 100 == 0 and evt != 0:
+            print(f"Processed {evt}/{nevts}")
+
         edep_tree.GetEntry(evt)
         groo_tree.GetEntry(evt)
 
         ## Add a check for empty images
-        if len(event.Trajectories) <=1: continue
+        if len(event.Trajectories) <=1:
+            nempty += 1
+            continue
 
         ## Get the primary lepton (assumes a well ordered stack)
         out_lep = event.Primaries[0].Particles[0]
@@ -687,19 +681,22 @@ def make_images(infilelist,
         if abs(out_lep.GetPDGCode()) != 13:
             nnc += 1
             continue
-        
+
+        ## Make a vectorized version of the G4 segments, and flag up special groups
+        segments = extract_segments(event)
+        excluded = get_excluded_masks(event)
+        flag_segments(segments, excluded)
+
         ## Check if the muon exits
-        if not exiting_muon(event, out_lep.GetTrackId(), bbox, exit_downstream):
+        if not exiting_muon(segments, out_lep.GetTrackId(), bbox, exit_downstream):
             nmuonfail += 1
             continue
 
-        ## Get a dictionary with a description of all of the IDs which we exclude
-        excluded_ids = get_excluded_ids(event)
-        
-        if hadron_cont and not hadron_contained_cut(event, excluded_ids, bbox):
+        ## Check if the hadrons are contained
+        if hadron_cont and not hadron_contained_cut(segments, out_lep.GetTrackId(), bbox):
             nhadfail += 1
             continue
-
+        
         ## If we pass the main selection cuts, get truth info for labels
         vertex = event.Primaries[0]
         vertex_particles = list(vertex.Particles)
@@ -716,7 +713,7 @@ def make_images(infilelist,
         particle_truth = get_particle_counts(pdg_list_truth)
 
         ## Get info for visible labels
-        deposition_features = get_deposition_features(event, excluded_ids)
+        deposition_features = get_deposition_features(segments)
 
         visible_pdg_list = [
             p.GetPDGCode()
@@ -731,20 +728,16 @@ def make_images(infilelist,
                                           particle_visible,
                                           deposition_features)
         
-        ## Get voxelised 3D hits
-        coords_3d_raw, values_3d_raw = get_3D_image_from_event(event, origin, voxel_size)
-        x_raw = coords_3d_raw[:, 0]
-        y_raw = coords_3d_raw[:, 1]
-        z_raw = coords_3d_raw[:, 2]
-        
-        ## Restrict to an area around the vertex and mask out the image
-        mask = ((x_raw >= -output_half_size[0] - offset[0]) & (x_raw < output_half_size[0] - offset[0]) &
-                (y_raw >= -output_half_size[1] - offset[1]) & (y_raw < output_half_size[1] - offset[1]) &
-                (z_raw >= -output_half_size[2] - offset[2]) & (z_raw < output_half_size[2] - offset[2]))
-        values_3d = values_3d_raw[mask]
+        ## Get voxelised 3D hits, already clipped to the image volume
+        coords_3d, values_3d = get_3D_image_from_event(segments, origin, voxel_size, img_lo, img_hi)
 
-        ## Shift so the masked coordinates start at (offset))
-        coords_3d = coords_3d_raw[mask] + offset + output_half_size 
+        ## Shift so that the image coordinates run from 0 to image_size - 1
+        coords_3d = coords_3d + offset + output_half_size
+        
+        ## Sanity check as rounding at the image faces can put a tiny deposit one voxel outside
+        in_image = np.all((coords_3d >= 0) & (coords_3d < output_full_size), axis=1)
+        coords_3d = coords_3d[in_image]
+        values_3d = values_3d[in_image]
 
         ## Apply threshold to 3D hits only
         if threshold > 0:
@@ -762,10 +755,6 @@ def make_images(infilelist,
             nminhits += 1
             continue        
         nselected += 1
-        
-        if coords_3d.size > 0:
-            assert coords_3d.min() >= 0, f"Negative coordinate: {coords_3d.min()}"
-            assert coords_3d.max() < image_size, f"Coordinate too large: {coords_3d.max()}"
         
         ## Project onto XZ (and sum duplicates)
         shape_xz = (output_full_size[0], output_full_size[2])
@@ -795,40 +784,12 @@ def make_images(infilelist,
 
         ## Optionally dump out some files to have a look at
         if make_plots:
-            cmap = cm.turbo.copy()
-            cmap.set_under("#F0F0F0")
-            
-            ## Rectangle is [x, y]
-            xz_rect = patches.Rectangle((bbox_pixel[0][2]+256+offset[2], bbox_pixel[0][0]+256+offset[0]),
-                                        bbox_pixel[1][2]-bbox_pixel[0][2],
-                                        bbox_pixel[1][0]-bbox_pixel[0][0],
-                                        linewidth=1, edgecolor='red', facecolor='none',
-                                        linestyle='dashed')
-            
-            plt.figure(figsize=(7,7))
-            ## This plots as [row, col] --> [x, y]
-            plt.imshow(this_xz.toarray(), origin='lower', vmin=1e-6, cmap=cmap)
-            plt.gca().add_patch(xz_rect)
-            plt.xlabel('Z')
-            plt.ylabel('X')
-            plt.tight_layout()
-            plt.savefig("plots/image_"+str(evt)+"_xz.png")
-            plt.close()
+            os.makedirs("plots", exist_ok=True)   # needs import os
+            lo = bbox_pixel[0] + offset + output_half_size
+            size = bbox_pixel[1] - bbox_pixel[0]
+            save_projection(this_xz, (lo[2], lo[0]), (size[2], size[0]), 'Z', 'X', f"plots/image_{evt}_xz.png")
+            save_projection(this_xy, (lo[1], lo[0]), (size[1], size[0]), 'Y', 'X', f"plots/image_{evt}_xy.png")
 
-            xy_rect = patches.Rectangle((bbox_pixel[0][1]+256+offset[1], bbox_pixel[0][0]+256+offset[0]),
-                                        bbox_pixel[1][1]-bbox_pixel[0][1],
-                                        bbox_pixel[1][0]-bbox_pixel[0][0],
-                                        linewidth=1, edgecolor='red', facecolor='none',
-                                        linestyle='dashed')
-            plt.figure(figsize=(7,7))
-            plt.imshow(this_xy.toarray(), origin='lower', vmin=1e-6, cmap=cmap)
-            plt.gca().add_patch(xy_rect)
-            plt.xlabel('Y')
-            plt.ylabel('X')
-            plt.tight_layout()
-            plt.savefig("plots/image_"+str(evt)+"_xy.png")
-            plt.close()
-            
     ## Write the images to an hdf5 file
     with h5py.File(output_file_name, 'w', libver='latest') as fout:
         N = len(event_data_list)
@@ -897,13 +858,14 @@ def make_images(infilelist,
         fout.create_dataset("particle_visible", data=particle_visible_array)
         fout.create_dataset("event_labels", data=event_labels_array)
         fout.create_dataset("event_id", data=event_ids)
-            
+        
     ## Report summary
-    print("Selected", nselected, "/", nevts, "events")
-    print("Rejected", nnc, "/", nevts, "as NC")
-    print("Rejected", nmuonfail, "/", nevts, "for muon kinematics")
-    print("Rejected", nhadfail, "/", nevts, "for uncontained hadrons")
-    print("Rejected", nminhits, "/", nevts, "which had N. hits <", min_hits)
+    print(f"Selected {nselected}/{nevts} events")
+    print(f"Rejected {nempty}/{nevts} as empty")   
+    print(f"Rejected {nnc}/{nevts} as not numu CC")
+    print(f"Rejected {nmuonfail}/{nevts} for muon kinematics")
+    print(f"Rejected {nhadfail}/{nevts} for uncontained hadrons")
+    print(f"Rejected {nminhits}/{nevts} which had N. hits < {min_hits}")
     ## Done
     
     
