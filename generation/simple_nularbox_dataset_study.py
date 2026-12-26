@@ -337,6 +337,17 @@ INTEGER_BINS = {
     "nproton": 21,
     "ncharged": 21,
     "ncluster": 11,
+    ## New!
+    "ndet_lambda0": 6,
+    "ndet_k0": 6,
+    "ndet_pi0": 6, 
+    "nvtx_att_20mev": 11,
+    "nvtx_att_50mev": 11,
+    "nvtx_att_100mev": 11,
+    "nvtx_det_20mev": 11,
+    "nvtx_det_50mev": 11,
+    "nvtx_det_100mev": 11,
+    "nmichel": 11,
 }
 
 
