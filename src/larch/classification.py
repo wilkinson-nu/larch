@@ -28,6 +28,38 @@ def supervised_loss(outputs, labels, classifier_config):
     return total_loss, loss_dict
 
 
+def average_precision(scores, targets):
+    n_pos = targets.sum()
+    if n_pos == 0: return float("nan")
+
+    order = scores.argsort(descending=True)
+    scores = scores[order]
+    tp = targets[order].double().cumsum(0)
+    n = torch.arange(1, len(scores) + 1, device=scores.device, dtype=torch.float64)
+
+    ## Only evaluate at the end of each run of tied scores (kNN votes have many ties)
+    last = torch.ones_like(scores, dtype=torch.bool)
+    last[:-1] = scores[1:] != scores[:-1]
+    tp, n = tp[last], n[last]
+
+    recall_step = torch.diff(tp, prepend=tp.new_zeros(1)) / n_pos
+    return (recall_step * tp / n).sum().item()
+
+
+## Gather 1D tensors that may differ in length between ranks
+def gather_variable(tensor):
+    size = torch.tensor([tensor.numel()], device=tensor.device)
+    sizes = [torch.zeros_like(size) for _ in range(dist.get_world_size())]
+    dist.all_gather(sizes, size)
+    sizes = [int(s) for s in sizes]
+
+    padded = tensor.new_zeros(max(sizes))
+    padded[:tensor.numel()] = tensor
+    gathered = [torch.empty_like(padded) for _ in sizes]
+    dist.all_gather(gathered, padded)
+    return torch.cat([g[:s] for g, s in zip(gathered, sizes)])
+
+
 class ClassificationMetrics:
     """
     Computes, for every particle/count target:
@@ -45,26 +77,14 @@ class ClassificationMetrics:
         self.reset()
 
     def reset(self):
-        self.total = {
-            name: torch.zeros((), device=self.device)
-            for name in self.classifier_config
-        }
-        self.abs_error = {
-            name: torch.zeros((), device=self.device)
-            for name in self.classifier_config
-        }
-        self.nonzero_tp = {
-            name: torch.zeros((), device=self.device)
-            for name in self.classifier_config
-        }
-        self.nonzero_fp = {
-            name: torch.zeros((), device=self.device)
-            for name in self.classifier_config
-        }
-        self.nonzero_fn = {
-            name: torch.zeros((), device=self.device)
-            for name in self.classifier_config
-        }
+        self.total = {name: torch.zeros((), device=self.device) for name in self.classifier_config}
+        self.abs_error = {name: torch.zeros((), device=self.device) for name in self.classifier_config}
+        self.nonzero_tp = {name: torch.zeros((), device=self.device) for name in self.classifier_config}
+        self.nonzero_fp = {name: torch.zeros((), device=self.device) for name in self.classifier_config}
+        self.nonzero_fn = {name: torch.zeros((), device=self.device) for name in self.classifier_config}        
+        self.scores = {name: [torch.empty(0, device=self.device)] for name in self.classifier_config}
+        self.present = {name: [torch.empty(0, device=self.device)] for name in self.classifier_config}
+
 
     @torch.no_grad()
     def update(
@@ -118,6 +138,9 @@ class ClassificationMetrics:
             self.nonzero_tp[name] += (predicted_nonzero & target_nonzero).sum()
             self.nonzero_fp[name] += (predicted_nonzero & ~target_nonzero).sum()
             self.nonzero_fn[name] += (~predicted_nonzero & target_nonzero).sum()
+            self.scores[name].append(nonzero_score.float())
+            self.present[name].append(target_nonzero.float())
+
 
     def reduce(self):
 
@@ -140,7 +163,9 @@ class ClassificationMetrics:
             self.nonzero_tp[name] = packed[2]
             self.nonzero_fp[name] = packed[3]
             self.nonzero_fn[name] = packed[4]
-
+            self.scores[name] = [gather_variable(torch.cat(self.scores[name]))]
+            self.present[name] = [gather_variable(torch.cat(self.present[name]))]
+            
     def compute(self):
         results = {}
 
@@ -152,23 +177,16 @@ class ClassificationMetrics:
             fp = self.nonzero_fp[name].item()
             fn = self.nonzero_fn[name].item()
 
-            mae = (
-                abs_error / total
-                if total > 0
-                else float("nan")
-            )
-
+            mae = abs_error / total if total > 0 else float("nan")
             f1_denominator = 2 * tp + fp + fn
-
-            f1_nonzero = (
-                2 * tp / f1_denominator
-                if f1_denominator > 0
-                else float("nan")
-            )
-
+            f1_nonzero = 2 * tp / f1_denominator if f1_denominator > 0 else float("nan")
+            present = torch.cat(self.present[name])
+            
             results[name] = {
                 "mae": mae,
                 "f1_nonzero": f1_nonzero,
+                "ap_nonzero": average_precision(torch.cat(self.scores[name]), present),
+                "prevalence": present.mean().item(),
             }
 
         return results
