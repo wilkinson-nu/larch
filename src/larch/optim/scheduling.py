@@ -2,7 +2,7 @@ import torch
 import math
 from torch import optim
 from larch.optim.lars import LARS, LARS_CosineScheduler, LARS_WSDScheduler
-from larch.distributed import print0
+from larch.distributed import print0, unwrap
 
 def build_onecycle(optimizer, max_lr, total_steps):
     return optim.lr_scheduler.OneCycleLR(optimizer,
@@ -121,7 +121,7 @@ def build_param_groups(encoder,
     """
     res_gamma_ids = set()
     if encoder is not None:
-        res_gamma_ids = {id(p) for p in encoder.residual_gammas() if p is not None}
+        res_gamma_ids = {id(p) for p in unwrap(encoder).residual_gammas() if p is not None}
 
     buckets = {k: ([], []) for k in ("enc", "omit", "head", "res_gamma")}
 
