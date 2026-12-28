@@ -35,7 +35,7 @@ from torch.utils.tensorboard import SummaryWriter
 from larch.datasets.nularbox.augmentations_2d import get_transform
 
 ## Supervised for kNN monitoring and linear probes
-from larch.datasets.nularbox.targets import MULTIPLICITY_TARGETS, LABEL_GROUPS, label_clamp
+from larch.datasets.nularbox.targets import label_clamp, PROBE_SETS
 from larch.evaluation.features import extract_features
 from larch.evaluation.linear import run_linear_probes, log_linear_results
 from larch.evaluation.knn import run_knn_probes, log_knn_results
@@ -174,16 +174,9 @@ def run_training(rank, local_rank, world_size, args):
     monitor_transform = get_transform(args.out_image_size, "no_aug")
 
     ## Use the default label groups to run monitoring probes on
-    MONITOR_LABEL_GROUPS = LABEL_GROUPS
+    MONITOR_CONFIG = PROBE_SETS[args.probe_set]
+    MONITOR_CLAMP = {group: label_clamp(t) for group, t in MONITOR_CONFIG.items()}
 
-    ## Apply maxima to the N. particle groups of interest
-    MONITOR_CONFIG = MULTIPLICITY_TARGETS
-    
-    MONITOR_CLAMP = {
-        name: label_clamp(MULTIPLICITY_TARGETS)
-        for name in MONITOR_LABEL_GROUPS
-    }
-    
     monitor_collate = partial(
         solo_labelled_collate_fn,
         label_clamp=MONITOR_CLAMP,
@@ -201,6 +194,7 @@ def run_training(rank, local_rank, world_size, args):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         seed=args.seed,
+        required_labels=MONITOR_CONFIG,
     )
 
     ## Additional regression targets
@@ -504,13 +498,11 @@ def run_training(rank, local_rank, world_size, args):
                 if run_knn:
                     knn_results = run_knn_probes(bank, query, device,
                                                  targets=MONITOR_CONFIG,
-                                                 label_groups=MONITOR_LABEL_GROUPS,
                                                  knn_k=args.knn_k,
                                                  knn_pca=args.knn_pca)
                 if run_linear:
                     linear_results = run_linear_probes(bank, query, device,
                                                        targets=MONITOR_CONFIG,
-                                                       label_groups=MONITOR_LABEL_GROUPS,
                                                        linear_epochs=args.linear_epochs,
                                                        linear_batch_size=args.linear_batch_size,
                                                        linear_lr=args.linear_lr,
@@ -583,7 +575,7 @@ def run_training(rank, local_rank, world_size, args):
             print0(f"Time taken: {(time.time()-tstart):.2f}")
             
         ## For checkpointing
-        if rank==0 and epoch%args.checkpoint_every == 0 and epoch != 0 and args.checkpoint_every > 0:
+        if rank==0 and args.checkpoint_every > 0 and epoch%args.checkpoint_every == 0 and epoch != 0:
             ckpt_file = state_file.with_name(f"{state_file.name}.check{epoch:03d}")
             save_checkpoint(encoder, heads, optimizer, scheduler, ckpt_file, epoch, metrics, args)
 
@@ -746,6 +738,7 @@ def build_parser():
     parser.add_argument("--linear_epochs", type=int)
     parser.add_argument("--linear_batch_size", type=int)
     parser.add_argument("--linear_lr", type=float)
+    parser.add_argument('--probe_set', type=str, choices=list(PROBE_SETS))
     
     ## Optional profiler/debugging
     parser.add_argument('--run_profiler', type=int, choices=[0,1])

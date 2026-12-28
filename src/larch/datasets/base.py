@@ -211,6 +211,16 @@ class single_2d_dataset_ME(Dataset):
         ## Apply some limitation to the size
         if self.max_events and max_events < self.length:
             self.length = self.max_events
+
+    def check_labels(self, required):
+        ## Opens files directly, so no handles are cached before workers fork
+        datasets = {"event": "event_labels"}
+        for start, file in zip(self.file_indices, self.hdf5_files):
+            if start >= self.length: break
+            with h5py.File(file, "r", libver="latest") as f:
+                for group, names in required.items():
+                    missing = set(names) - set(f[datasets.get(group, group)].dtype.names)
+                    if missing: raise KeyError(f"{file}: {group} is missing {sorted(missing)}")
             
     @staticmethod
     def _apply_transform(transform, coords, feats):

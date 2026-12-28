@@ -85,7 +85,6 @@ def run_knn_probes(bank,
                    query,
                    device,
                    targets,
-                   label_groups,
                    *,
                    knn_k,
                    knn_pca,
@@ -103,15 +102,12 @@ def run_knn_probes(bank,
         indices = knn_neighbors(q, b, k=knn_k, metric=metric)
         
         knn_results[metric] = {}
-        for group in label_groups:
+        for group, group_targets in targets.items():
             votes = {
-                name: knn_votes_from_neighbors(
-                    indices,
-                    bank["labels"][group][name],
-                    cfg["n_classes"]
-                )
-                for name, cfg in targets.items()}
-            m = ClassificationMetrics(targets, device=device)
+                name: knn_votes_from_neighbors(indices, bank["labels"][group][name], cfg["n_classes"])
+                for name, cfg in group_targets.items()
+            }
+            m = ClassificationMetrics(group_targets, device=device)
             m.update(votes, query["labels"][group], outputs_are_logits=False)
             knn_results[metric][group] = m.compute()
     return knn_results

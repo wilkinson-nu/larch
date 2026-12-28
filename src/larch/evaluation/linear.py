@@ -120,7 +120,6 @@ def run_linear_probes(bank,
                       query,
                       device,
                       targets,
-                      label_groups,
                       *,
                       linear_epochs,
                       linear_batch_size,
@@ -129,11 +128,11 @@ def run_linear_probes(bank,
 
     print0(f"Running linear probes")
     linear_results = {}
-    for group in label_groups:
+    for group, group_targets in targets.items():
         linear_results[group] = fit_linear_probe(
             bank["feats"], bank["labels"][group],
             query["feats"], query["labels"][group],
-            classifier_config=targets,
+            classifier_config=group_targets,
             device=device,
             epochs=linear_epochs,
             batch_size=linear_batch_size,

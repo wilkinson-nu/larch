@@ -116,7 +116,8 @@ def build_monitoring_data(*,
                           world_size,
                           batch_size,
                           num_workers,
-                          seed):
+                          seed,
+                          required_labels=None):
     
     # Ensure DistributedSampler does not need to pad either subset
     for name, n in (("nquery", nquery), ("nbank", nbank)):
@@ -131,6 +132,9 @@ def build_monitoring_data(*,
                                         nom_transform=nom_transform,
                                         max_events=required_events)
 
+    ## Check that the requested labels are there
+    if required_labels: full_dataset.check_labels(required_labels)
+    
     if len(full_dataset) < required_events:
         raise ValueError(f"Monitoring requires {required_events} total events, "
                          f"but dataset contains only {len(full_dataset)}")

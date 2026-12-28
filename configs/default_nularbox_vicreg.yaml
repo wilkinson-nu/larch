@@ -89,6 +89,7 @@ linear_every: 2
 linear_epochs: 20
 linear_batch_size: 8192
 linear_lr: 0.01
+probe_set: v2
 
 ## ---- profiling / logging ----
 run_profiler: 0
